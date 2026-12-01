@@ -50,9 +50,9 @@ test("rinnet 快照贯穿分表、单曲、牌子、等级任务，不回退到�
     assert.match(app.captured.chart.profile.avatarUrl, /^data:image\/svg\+xml;base64,/);
     assert.equal(app.captured.chart.profile.dataSource, "rinnet");
     assert.equal(app.captured.chart.best[0].score, row.techScoreMax);
-    assert.equal(app.captured.chart.best[0].constant,14.8,"忽略本地 14.6 定数");
-    assert.equal(app.captured.chart.new[0].constant,14.8);
-    assert.equal(app.captured.chart.platinum[0].constant,14.8);
+    assert.equal(app.captured.chart.best[0].constant, 14.6, "本地已收录谱面优先采用本地 14.6 定数");
+    assert.equal(app.captured.chart.new[0].constant, 14.6);
+    assert.equal(app.captured.chart.platinum[0].constant, 14.6);
     assert.equal(app.captured.chart.platinum[0].platinumScoreMax, 3220);
     assert.equal(app.captured.chart.platinum[0].platinumScoreTheory, 3316);
     assert.ok(app.captured.chart.best[0].jacketUrl);
@@ -251,7 +251,7 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
     });
   }
   const otoPlatinum = [
-    // 870 紫在 P50 里大饼 5 星（1065），rinnet 4 星（876）→ 同曲 B50 取 rinnet、P50 取大饼！
+    // 870 紫在 P50 里大饼 5 星（1065），rinnet 4 星（852）→ 同曲 B50 取 rinnet、P50 取大饼！
     {
       music_id: 870, difficulty_id: 3, score: 1000000, rating: 1065,
       is_all_break: false, is_full_combo: false, is_full_bell: false,
@@ -264,6 +264,13 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
       is_all_break: false, is_full_combo: false, is_full_bell: false,
       platinum_score_star: 2, platinum_score_max: 2496, platinum_score_theory: 2602,
       music: { music_id: otoHash(692), name: "Blows Up Everything", artist: "USAO", level_info: { difficulty: 2, level: 17 } },
+    },
+    // 469 红（Falsum Atlantis.）：模拟旧服务器给 13.3（176），合并时按本地 Act.2 13.1 重算为 171
+    {
+      music_id: 469, difficulty_id: 2, score: 1008676, rating: 176,
+      is_all_break: false, is_full_combo: true, is_full_bell: true,
+      platinum_score_star: 1, platinum_score_max: 2725, platinum_score_theory: 2872,
+      music: { music_id: otoHash(469), name: "Falsum Atlantis.", artist: "kanone", level_info: { difficulty: 2, level: 19 } },
     },
   ];
   for (let i = 0; i < 50; i++) {
@@ -278,6 +285,7 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   const remoteMusic = [
     { id: 870, name: "VIIIbit Explorer", artistName: "Lime", level3: "14,80", noteTotal: [100, 200, 300, 1658, 0] },
     { id: 110, name: "エンドマークに希望と涙を添えて", artistName: "cosMo＠暴走P", level3: "14,20", noteTotal: [100, 200, 300, 1600, 0] },
+    { id: 638, name: "足立オウフwwww", artistName: "笑う角を曲がる", level3: "13,80", noteTotal: [274, 554, 840, 1289, 0] },
     { id: 99999, name: "双服新歌测试", artistName: "Tester", level3: "14,20", noteTotal: [100, 200, 300, 1500, 0] },
     { id: 1151, name: "Straight into the lights", artistName: "Cosmograph", level2: "13,20", noteTotal: [100, 200, 1200, 1500, 0] },
     { id: 1178, name: "キスキツネ", artistName: "HIMEHINA", level3: "14,80", noteTotal: [100, 200, 300, 1400, 0] },
@@ -286,25 +294,27 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   ];
   const rinnetRating = ratingData({
     old50: [
-      // 870 紫：rinnet 17350 > 大饼 16050 → 胜出
+      // 870 紫：本地定数 14.6 → rinnet 重算 17150 > 大饼 16050 → 胜出
       { musicId: 870, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 3220, platinumScoreStar: 4 },
+      // 638 紫（足立オウフwwww）：服务器 13.8，按本地 Act.2 13.9 重算为 16020（高于 110 紫的 15910）
+      { musicId: 638, level: 3, techScoreMax: 1007705, isAllBreak: false, isFullCombo: false, isFullBell: true, platinumScoreMax: 2400, platinumScoreStar: 0 },
       // 110 紫：rinnet 15650 < 大饼 15910 → 大饼胜出
       { musicId: 110, level: 3, techScoreMax: 1000000, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2000, platinumScoreStar: 0 },
-      // 99999 紫：rinnet 16200 > 大饼 15450 → 胜出并借用大饼 CDN 曲绘
+      // 99999 紫（本地曲库外新歌）：回退服务器定数 14.2 → rinnet 16250 > 大饼 15650 → 胜出并借用大饼 CDN 曲绘
       { musicId: 99999, level: 3, techScoreMax: 1007500, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2100, platinumScoreStar: 0 },
     ],
     new10: [
-      // 1178 紫：17350（最高）
+      // 1178 紫（本地定数 13.8）：13.8 + 1.9 + 0.3 + 0.3 + 0.05 = 16.350（最高）
       { musicId: 1178, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2000, platinumScoreStar: 0 },
-      // 1151 红：15200 > 大饼 2944*5=14720 → 胜出
+      // 1151 红（本地定数 12.7）：12.7 + 1.75 + 0.3 = 14.750 > 大饼 1151（本地 12.7 重算 14.570）→ 胜出
       { musicId: 1151, level: 2, techScoreMax: 1007500, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2300, platinumScoreStar: 0 },
-      // 1124 红：14800 < 大饼 1076 的 3084*5=15420 → 排在大饼 1076 后面
+      // 1124 红（本地定数 11.0）：11.0 + 1.9 + 0.3 + 0.1 = 13.300
       { musicId: 1124, level: 2, techScoreMax: 1009000, isAllBreak: false, isFullCombo: true, isFullBell: false, platinumScoreMax: 1900, platinumScoreStar: 0 },
     ],
     pScore: [
-      // 870 紫：rinnet 4 星 876 < 大饼 5 星 1065 → 大饼胜出
+      // 870 紫：本地 14.6，rinnet 4 星 852 < 大饼 5 星 1065 → 大饼胜出
       { musicId: 870, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 3220, platinumScoreStar: 4 },
-      // 692 红：rinnet 3 星 468 > 大饼 2 星 312 → rinnet 胜出
+      // 692 红：本地 12.5，rinnet 3 星 468 > 大饼 2 星 312 → rinnet 胜出
       { musicId: 692, level: 2, techScoreMax: 1008500, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2550, platinumScoreStar: 3 },
     ],
   }, remoteMusic);
@@ -335,25 +345,29 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   assert.equal(mergedOtoPrimary.profile.lastPlayTime, "2026-11-25    18:30:00", "最后游玩时间取较新的一边");
 
   assert.equal(mergedOtoPrimary.best.length, 50, "B50 上限 50 曲");
-  assert.equal(mergedOtoPrimary.best[0].title, "VIIIbit Explorer", "870 取 rinnet 更高分");
-  assert.equal(mergedOtoPrimary.best[0].rating, 17350);
-  assert.equal(mergedOtoPrimary.best[1].title, "双服新歌测试", "99999 取 rinnet 更高分");
+  assert.equal(mergedOtoPrimary.best[0].title, "VIIIbit Explorer", "870 取 rinnet 更高分（本地定数 14.6）");
+  assert.equal(mergedOtoPrimary.best[0].constant, 14.6);
+  assert.equal(mergedOtoPrimary.best[0].rating, 17150);
+  assert.equal(mergedOtoPrimary.best[1].title, "双服新歌测试", "99999 曲库外新歌回退服务器定数 14.2");
+  assert.equal(mergedOtoPrimary.best[1].constant, 14.2);
   assert.equal(mergedOtoPrimary.best[1].jacketUrl, `https://oss-hd1.bemanicn.com/SDDT/cover/${otoHash(99999)}.webp-thumbnail`, "曲库外胜出曲目借用大饼曲绘");
-  assert.equal(mergedOtoPrimary.best[2].title, "エンドマークに希望と涙を添えて", "110 取大饼更高分");
-  assert.equal(mergedOtoPrimary.best[2].rating, 15910);
+  assert.equal(mergedOtoPrimary.best[2].title, "足立オウフwwww", "638 按本地 Act.2 定数 13.9 重算为 16.020，排在 15.910 前");
+  assert.equal(mergedOtoPrimary.best[2].constant, 13.9);
+  assert.equal(mergedOtoPrimary.best[2].rating, 16020);
+  assert.equal(mergedOtoPrimary.best[3].title, "エンドマークに希望と涙を添えて", "110 取大饼更高分");
+  assert.equal(mergedOtoPrimary.best[3].rating, 15910);
   assert.equal(mergedOtoPrimary.best.filter((item) => item.title === "VIIIbit Explorer").length, 1, "同谱面去重不重复上榜");
   assert.equal("_mergeKey" in mergedOtoPrimary.best[0], false, "不泄漏内部合并字段");
 
   assert.equal(mergedOtoPrimary.new.length, 10, "N10 上限 10 曲");
   assert.deepEqual(
-    mergedOtoPrimary.new.slice(0, 4).map((item) => [item.title, item.rating]),
+    mergedOtoPrimary.new.slice(0, 3).map((item) => [item.title, item.constant, item.rating]),
     [
-      ["キスキツネ", 17350],
-      ["耐冬花麗", 15420],
-      ["Straight into the lights", 15250],
-      ["アンビバレンス", 14800],
+      ["キスキツネ", 13.8, 16350],
+      ["耐冬花麗", 13.6, 15420],
+      ["Straight into the lights", 12.7, 14750],
     ],
-    "N10 量纲统一后，大饼 3084（15420）排在 rinnet 17350 后、15200/14800 前"
+    "N10 已收录谱面按本地定数重算并重排，未收录谱面沿用服务器定数"
   );
   assert.equal(mergedOtoPrimary.new.filter((item) => item.title === "Straight into the lights").length, 1, "N10 同谱面去重");
 
@@ -364,6 +378,9 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   assert.equal(mergedOtoPrimary.platinum[1].title, "Blows Up Everything", "692 P50 取 rinnet 3 星");
   assert.equal(mergedOtoPrimary.platinum[1].platinumScoreStar, 3);
   assert.equal(mergedOtoPrimary.platinum[1].rating, 468);
+  assert.equal(mergedOtoPrimary.platinum[2].title, "Falsum Atlantis.", "469 P50 按本地 Act.2 13.1 重算为 171");
+  assert.equal(mergedOtoPrimary.platinum[2].constant, 13.1);
+  assert.equal(mergedOtoPrimary.platinum[2].rating, 171);
 
   const sum = (list) => Math.floor(list.reduce((acc, item) => acc + item.rating, 0) / 50);
   assert.equal(mergedOtoPrimary.summary.bestRating, sum(mergedOtoPrimary.best));

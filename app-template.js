@@ -67,8 +67,8 @@ const BROWSER_CANDIDATES = [
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ];
-// 4.2.8：新增大饼 + rinnet 双服合并 B110 分表（B50/N10/P50 取合并后最好成绩，其余功能不变）。
-const VERSION = "4.2.8-merged-chart";
+// 4.2.9：/合并分表 与单服 rinnet /分表 优先采用本地曲库定数重算单曲 Rating 并重排，曲库外新歌自动回退服务器定数；单服大饼 /分表 与其他功能不变。
+const VERSION = "4.2.9-local-constants";
 
 // 开发模式（node ongenki-exe.js 直跑）时用 cwd，exe 模式用 exe 所在目录；
 // GUI 会把核心解压到临时目录运行，用 ONGEKI_APP_DIR 指回 GUI 所在目录（配置文件放那里）
@@ -1239,22 +1239,30 @@ function buildOtogameRemoteConstants(best, newest, platinum) {
   return constants;
 }
 
-function mapThemeRatingItem(item, catalogIndex, remoteConstants = new Map()) {
+function mapThemeRatingItem(item, catalogIndex, remoteConstants = new Map(), options = {}) {
   const music = item?.music || {};
   const title = music.name || item.music_name || item.title || "未命名曲目";
   const artist = music.artist || item.artist || "";
   const difficultyId = Number(item.difficulty_id ?? music?.level_info?.difficulty ?? 3);
   const song = findThemeSong(catalogIndex, title, artist, difficultyId);
   const internalSong = findThemeInternalSong(catalogIndex, item, title, artist, difficultyId);
-  // 大饼只接受反推结果；rinnet 只接受入口从服务器曲库读取的定数。
-  // 本地曲库只用于歌曲识别及其他元数据，不能作为定数兜底。
-  const constant = item.dataSource === "rinnet"
-    ? item.constant_source === "rinnet-server-catalog" && typeof item.chart_constant === "number" &&
-      item.chart_constant > 0 && item.chart_constant <= 15.9 && Number.isInteger(item.chart_constant * 10)
-      ? item.chart_constant : undefined
-    : remoteConstants.get(otogameChartIdentity(item));
+  const localConstantRaw = internalSong ? getThemeInternalConstant(internalSong, difficultyId) : null;
+  const localConstant = typeof localConstantRaw === "number" && localConstantRaw > 0 &&
+    localConstantRaw <= 15.9 && Number.isInteger(localConstantRaw * 10) ? localConstantRaw : null;
+  const rinnetConstant = ["local-internal-catalog", "rinnet-server-catalog"].includes(item.constant_source) &&
+    typeof item.chart_constant === "number" && item.chart_constant > 0 &&
+    item.chart_constant <= 15.9 && Number.isInteger(item.chart_constant * 10)
+    ? item.chart_constant : undefined;
+  // 单服大饼只接受服务器反推；单服 rinnet 由入口优先采用本地定数、曲库外新歌回退服务器定数；
+  // 双服合并（preferLocalConstant）两边均优先采用本地定数重算，曲库外新歌回退各自服务器定数。
+  const usedLocalConstant = Boolean(options.preferLocalConstant && localConstant !== null);
+  const constant = usedLocalConstant
+    ? localConstant
+    : item.dataSource === "rinnet"
+      ? rinnetConstant
+      : remoteConstants.get(otogameChartIdentity(item));
   if (!Number.isFinite(constant)) {
-    const reason = item.dataSource === "rinnet" ? "：缺少有效的 rinnet 服务器定数，请同时更新 QQ 入口与核心" : "：大饼数据无法唯一反推";
+    const reason = item.dataSource === "rinnet" ? "：缺少有效的 rinnet 定数，请同时更新 QQ 入口与核心" : "：大饼数据无法唯一反推";
     throw new Error(`曲目“${title}”的 ${themeChartKey(difficultyId) || difficultyId} 定数未找到${reason}，已中止生成`);
   }
   // 缺少曲绘资源 ID 时（面板刚收录的新歌）用本地占位图，不让整张分表失败。
@@ -1284,6 +1292,7 @@ function mapThemeRatingItem(item, catalogIndex, remoteConstants = new Map()) {
     jacketCacheKey: !internalSong && item.dataSource !== "rinnet" && /^[a-f0-9]{32}$/i.test(String(coverId))
       ? `otogame-${coverId}` : null,
     songId: internalSong ? internalSong.id : null,
+    ...(options.preferLocalConstant ? { _usedLocalConstant: usedLocalConstant } : {}),
   };
 }
 
@@ -1513,7 +1522,7 @@ function mergeRatingList(otoItems, rinnetItems, limit, compare) {
   return [...bestByChart.values()]
     .sort(compare)
     .slice(0, limit)
-    .map(({ _mergeKey, _source, ...clean }) => clean);
+    .map(({ _mergeKey, _source, _usedLocalConstant, ...clean }) => clean);
 }
 
 function parseLastPlayTimestamp(value) {
@@ -1573,6 +1582,19 @@ function mergeChartProfiles(otogameProfile, rinnetProfile, primarySource = "otog
   };
 }
 
+function recalculateMergedRating(mapped, kind) {
+  if (kind === "platinum") {
+    return Math.floor(mapped.platinumScoreStar * mapped.constant * mapped.constant + 1e-9);
+  }
+  const tech = otogameTechnicalRating(Math.round(mapped.constant * 10), {
+    score: mapped.score,
+    is_all_break: mapped.isAllBreak,
+    is_full_combo: mapped.isFullCombo,
+    is_full_bell: mapped.isFullBell,
+  });
+  return kind === "new" ? Math.floor(tech / 5) * 5 : tech;
+}
+
 function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rinnetProfile, primarySource = "otogame") {
   let otoPayload;
   try {
@@ -1585,24 +1607,27 @@ function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rin
   const otoConstants = buildOtogameRemoteConstants(oto.best, oto.newest, oto.platinum);
   const rin = unwrapThemeRating(rinnetRating);
 
-  const mapTagged = (items, source, constants, transform) => items.map((raw) => {
-    const mapped = mapThemeRatingItem(raw, catalogIndex, constants);
-    const adjusted = transform ? transform(mapped, raw) : mapped;
+  // 合并分表优先使用本地曲库定数并按服务器成绩/灯牌/白金星数重算单曲 Rating；
+  // 本地曲库未收录的新歌自动回退到各自服务器的定数与 Rating（大饼 N10 仍乘以 5 对齐量纲）。
+  const mapTagged = (items, source, kind, constants) => items.map((raw) => {
+    const mapped = mapThemeRatingItem(raw, catalogIndex, constants, { preferLocalConstant: true });
+    let rating = mapped.rating;
+    if (mapped._usedLocalConstant) {
+      rating = recalculateMergedRating(mapped, kind);
+    } else if (source === "otogame" && kind === "new") {
+      rating = Math.round(mapped.rating * 5);
+    }
+    const adjusted = { ...mapped, rating };
     return { ...adjusted, _mergeKey: mergedChartKey(raw, adjusted), _source: source };
   });
 
-  // 大饼 N10 的原始 rating 已除以 5（如 3084），rinnet N10 为截断到 0.005 的完整单曲 Rating（如 15420）。
-  // 合并前将大饼 N10 乘以 5 对齐到同一量纲，比较、卡片展示与总和除以 50 均精确一致。
-  const otoBest = mapTagged(oto.best, "otogame", otoConstants);
-  const otoNew = mapTagged(oto.newest, "otogame", otoConstants, (mapped) => ({
-    ...mapped,
-    rating: Math.round(mapped.rating * 5),
-  }));
-  const otoPlatinum = mapTagged(oto.platinum, "otogame", otoConstants);
+  const otoBest = mapTagged(oto.best, "otogame", "best", otoConstants);
+  const otoNew = mapTagged(oto.newest, "otogame", "new", otoConstants);
+  const otoPlatinum = mapTagged(oto.platinum, "otogame", "platinum", otoConstants);
 
-  const rinBest = mapTagged(rin.best, "rinnet", new Map());
-  const rinNew = mapTagged(rin.newest, "rinnet", new Map());
-  const rinPlatinum = mapTagged(rin.platinum, "rinnet", new Map());
+  const rinBest = mapTagged(rin.best, "rinnet", "best", new Map());
+  const rinNew = mapTagged(rin.newest, "rinnet", "new", new Map());
+  const rinPlatinum = mapTagged(rin.platinum, "rinnet", "platinum", new Map());
 
   const normalCompare = (a, b) => compareMergedNormal(a, b, primarySource);
   const platinumCompare = (a, b) => compareMergedPlatinum(a, b, primarySource);

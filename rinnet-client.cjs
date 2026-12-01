@@ -159,32 +159,68 @@ function serverChartConstant(song, difficulty) {
   }
   return hundredths / 100;
 }
+function localChartConstant(song, difficulty) {
+  const pos = difficulty === 10 ? 4 : difficulty;
+  const raw = Array.isArray(song?.const) ? song.const[pos] : null;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0 || value > 15.9 || !Number.isInteger(value * 10)) return null;
+  return value;
+}
 function ratingData(raw, rawMusicCatalog) {
   const value = unwrap(raw);
   if (!value || !Array.isArray(value.old50) || !Array.isArray(value.new10) || !Array.isArray(value.pScore)) fail("FORMAT", "rinnet 没有返回新版 B50、N10 和 P50 数据，请在网站确认音击版本。");
-  const remoteSongs = serverMusicIndex(rawMusicCatalog);
+  let remoteSongs = null;
+  let remoteError = null;
+  if (rawMusicCatalog !== undefined) {
+    try { remoteSongs = serverMusicIndex(rawMusicCatalog); }
+    catch (err) { remoteError = err; }
+  }
+  function requireRemoteSongs() {
+    if (remoteSongs) return remoteSongs;
+    if (remoteError) throw remoteError;
+    fail("FORMAT", "rinnet 服务器曲库格式异常，不能核对当前定数。");
+  }
   function list(rows, kind, max) {
     if (rows.length > max) fail("FORMAT", "rinnet 的分表数量与预期不一致，这次先不出图啦。");
-    return normalizeScores(rows).map(item => {
-      const song = remoteSongs.get(item.musicId), pos = item.difficulty === 10 ? 4 : item.difficulty;
-      const constant = serverChartConstant(song, item.difficulty);
-      if (typeof song.name !== "string" || !song.name.trim()) fail("FORMAT", "rinnet 服务器曲库缺少歌曲名称，不能核对这份分表。");
+    const mapped = normalizeScores(rows).map(item => {
+      const localSong = byId.get(item.musicId), pos = item.difficulty === 10 ? 4 : item.difficulty;
+      const localConstant = localChartConstant(localSong, item.difficulty);
+      let song = remoteSongs?.get(item.musicId) || null;
+      let constant = localConstant;
+      let constantSource = "local-internal-catalog";
+      if (constant === null) {
+        song = requireRemoteSongs().get(item.musicId);
+        constant = serverChartConstant(song, item.difficulty);
+        constantSource = "rinnet-server-catalog";
+      }
+      const title = (typeof localSong?.name === "string" && localSong.name.trim())
+        ? localSong.name
+        : (typeof song?.name === "string" && song.name.trim() ? song.name : "");
+      if (!title) fail("FORMAT", "rinnet 服务器曲库缺少歌曲名称，不能核对这份分表。");
+      const artist = String(localSong?.artistName || song?.artistName || "");
       // RinNET supplies the earned P score, but not the chart's theoretical max.
       // Each note can contribute two Platinum Score points.
-      const noteTotal = Number(song.noteTotal?.[pos] ?? byId.get(item.musicId)?.noteTotal?.[pos]);
+      const noteTotal = Number(localSong?.noteTotal?.[pos] ?? song?.noteTotal?.[pos]);
       if (kind === "platinum" && (!Number.isSafeInteger(noteTotal) || noteTotal <= 0)) {
         fail("CATALOG", "这份 rinnet 分表的白金分理论值还不在本地曲库里，需要更新曲库后再查。");
       }
       let rating = technicalRating(constant, item);
       if (kind === "new") rating = Math.floor(rating / 5) * 5;
       if (kind === "platinum") rating = Math.floor(item.platinumScoreStar * constant * constant + 1e-9);
-      return { song_id: item.musicId, dataSource: "rinnet", chart_constant: constant, constant_source: "rinnet-server-catalog",
-        music: { name: song.name, artist: String(song.artistName || ""), music_id: String(item.musicId) },
+      return { song_id: item.musicId, dataSource: "rinnet", chart_constant: constant, constant_source: constantSource,
+        music: { name: title, artist, music_id: String(item.musicId) },
         difficulty_id: item.difficulty, score: item.techScoreMax, rating,
         is_all_break: item.isAllBreak, is_full_combo: item.isFullCombo, is_full_bell: item.isFullBell,
         platinum_score_star: item.platinumScoreStar, platinum_score_max: item.platinumScoreMax,
         ...(kind === "platinum" ? { platinum_score_theory: noteTotal * 2 } : {}) };
     });
+    if (kind === "platinum") {
+      mapped.sort((a, b) => (b.rating - a.rating) || (b.platinum_score_star - a.platinum_score_star) || (b.platinum_score_max - a.platinum_score_max) || (b.chart_constant - a.chart_constant));
+    } else {
+      mapped.sort((a, b) => (b.rating - a.rating) || (b.score - a.score) || (b.chart_constant - a.chart_constant));
+    }
+    return mapped;
   }
   const best = list(value.old50, "best", 50), newest = list(value.new10, "new", 10), platinum = list(value.pScore, "platinum", 50);
   const average = rows => Math.floor(rows.reduce((n, row) => n + row.rating, 0) / 50);

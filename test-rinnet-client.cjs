@@ -148,34 +148,53 @@ test("技术 Rating：分段、加成与大饼口径一致", () => {
   assert.equal(rinnet.technicalRating(10.0, { techScoreMax: 700000 }), Math.floor(4000 * 200000 / 300000));
 });
 
-test("ratingData：B50/N10/P50 使用服务器定数，即使本地定数不同", () => {
+test("ratingData：本地曲库已收录的谱面优先使用本地最新定数并重排，曲库外新歌回退服务器定数", () => {
+  // 870 紫本地定数 14.6（服务器给 14.8 时仍以本地 14.6 为准）
   const row = { musicId: 870, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2000, platinumScoreStar: 4 };
   const data = rinnet.ratingData(ok({ old50: [row], new10: [row], pScore: [row] }), ok([REMOTE_MUSIC]));
-  const expected = 17350; // 14.8 + 插值 1.9 + SSS+ 0.3 + AB 0.3 + FB 0.05
+  const expected = 17150; // 14.6 + 插值 1.9 + SSS+ 0.3 + AB 0.3 + FB 0.05
   assert.equal(data.best_rating_list[0].rating, expected);
   assert.equal(data.best_new_rating_list[0].rating, Math.floor(expected / 5) * 5, "N10 截断到 0.005 的倍数");
-  assert.equal(data.p_score_rating_list[0].rating,876, "P 分按服务器定数 14.8 与星数计算");
-  for (const list of [data.best_rating_list,data.best_new_rating_list,data.p_score_rating_list]) {
-    assert.equal(list[0].chart_constant,14.8);
-    assert.equal(list[0].constant_source,"rinnet-server-catalog");
+  assert.equal(data.p_score_rating_list[0].rating, 852, "P 分按本地定数 14.6 与星数计算（4 * 14.6^2 = 852.64）");
+  for (const list of [data.best_rating_list, data.best_new_rating_list, data.p_score_rating_list]) {
+    assert.equal(list[0].chart_constant, 14.6);
+    assert.equal(list[0].constant_source, "local-internal-catalog");
   }
   assert.equal(data.p_score_rating_list[0].platinum_score_max, 2000, "斜杠左侧使用已取得的白金分");
   assert.equal(data.p_score_rating_list[0].platinum_score_theory, 3316, "斜杠右侧为该谱面 1658 个音符×2");
   assert.equal(data.best_rating_list[0].song_id, 870);
   assert.equal(data.best_rating_list[0].is_all_break, true);
   assert.equal(data.rating, data.best_rating + data.best_new_rating + data.p_score_rating);
-  assert.equal(rinnet.ratingData(ok({old50:[row],new10:[],pScore:[]}),{data:[REMOTE_MUSIC]}).best_rating_list[0].chart_constant,14.8);
+  assert.equal(rinnet.ratingData(ok({ old50: [row], new10: [], pScore: [] }), { data: [REMOTE_MUSIC] }).best_rating_list[0].chart_constant, 14.6);
   assert.throws(() => rinnet.ratingData(ok({ old50: [row] })), /新版 B50、N10 和 P50/);
-  assert.throws(() => rinnet.ratingData(ok({ old50: [{ ...row, musicId: 99999999 }], new10: [], pScore: [] }),[REMOTE_MUSIC]), /服务器曲库/);
+  assert.throws(() => rinnet.ratingData(ok({ old50: [{ ...row, musicId: 99999999 }], new10: [], pScore: [] }), [REMOTE_MUSIC]), /服务器曲库/);
+
+  // 实测场景：足立オウフwwww（id638 紫）在 rinnet 服务器为 Act.1 13.8，本地为 Act.2 13.9（15.920 -> 16.020）；
+  // Falsum Atlantis.（id469 红）在 rinnet 服务器为 Act.1 13.3，本地为 Act.2 13.1（15.617 -> 15.417，P50 176 -> 171），且重算后重新降序排列。
+  const adachi = { musicId: 638, level: 3, techScoreMax: 1007705, isAllBreak: false, isFullCombo: false, isFullBell: true, platinumScoreMax: 2400, platinumScoreStar: 0 };
+  const falsum = { musicId: 469, level: 2, techScoreMax: 1008676, isAllBreak: false, isFullCombo: true, isFullBell: true, platinumScoreMax: 2725, platinumScoreStar: 1 };
+  const act2 = rinnet.ratingData(ok({ old50: [falsum, adachi], new10: [], pScore: [falsum] }), ok([
+    { id: 638, name: "足立オウフwwww", artistName: "笑う角を曲がる", level3: "13,80" },
+    { id: 469, name: "Falsum Atlantis.", artistName: "kanone", level2: "13,30" },
+  ]));
+  assert.equal(act2.best_rating_list[0].song_id, 638, "重算后足立 16.020 排在前面");
+  assert.equal(act2.best_rating_list[0].chart_constant, 13.9);
+  assert.equal(act2.best_rating_list[0].rating, 16020);
+  assert.equal(act2.best_rating_list[1].song_id, 469);
+  assert.equal(act2.best_rating_list[1].chart_constant, 13.1);
+  assert.equal(act2.best_rating_list[1].rating, 15417);
+  assert.equal(act2.p_score_rating_list[0].chart_constant, 13.1);
+  assert.equal(act2.p_score_rating_list[0].rating, 171);
 });
 
-test("rinnet 服务器曲库缺失、重复或定数格式无效时不回退本地", () => {
-  const rating = {old50:[{musicId:870,level:3,techScoreMax:1009000}],new10:[],pScore:[]};
-  for (const catalog of [undefined,{},[REMOTE_MUSIC,REMOTE_MUSIC]]) {
-    assert.throws(()=>rinnet.ratingData(rating,catalog),/服务器曲库/);
+test("rinnet 曲库外新歌缺少有效服务器曲库或定数格式无效时拒绝出图", () => {
+  const unknownSong = { ...REMOTE_MUSIC, id: 99999999, name: "曲库外测试新歌" };
+  const rating = { old50: [{ musicId: 99999999, level: 3, techScoreMax: 1009000 }], new10: [], pScore: [] };
+  for (const catalog of [undefined, {}, [unknownSong, unknownSong]]) {
+    assert.throws(() => rinnet.ratingData(rating, catalog), /服务器曲库/);
   }
-  for (const level3 of [undefined,null,"14+","14,6","14,100","14,60 trailing","0,00","16,00",14.6]) {
-    assert.throws(()=>rinnet.ratingData(rating,[{...REMOTE_MUSIC,level3}]),/不回退本地/);
+  for (const level3 of [undefined, null, "14+", "14,6", "14,100", "14,60 trailing", "0,00", "16,00", 14.6]) {
+    assert.throws(() => rinnet.ratingData(rating, [{ ...unknownSong, level3 }]), /服务器曲库/);
   }
 });
 
@@ -302,22 +321,22 @@ test("分表快照：绑定卡不是默认卡时拒绝，默认卡才读 newRati
   assert.ok(server.calls.some((c) => c.route === "api/game/ongeki/data/musicList"));
 });
 
-test("rinnet 每次分表重新读取服务器曲库，不复用过旧定数；读取失败直接报错", async () => {
+test("rinnet 每次分表重新读取服务器曲库，曲库外新歌不复用过旧定数；读取失败直接报错", async () => {
   let level3 = "14,80";
-  const row = {musicId:870,level:3,techScoreMax:1009000};
+  const row = { musicId: 99999999, level: 3, techScoreMax: 1009000 };
   const server = snapshotServer({
-    "api/game/ongeki/newRating":ok({old50:[row],new10:[],pScore:[]}),
-    "api/game/ongeki/data/musicList":()=>ok([{...REMOTE_MUSIC,level3}])
+    "api/game/ongeki/newRating": ok({ old50: [row], new10: [], pScore: [] }),
+    "api/game/ongeki/data/musicList": () => ok([{ ...REMOTE_MUSIC, id: 99999999, name: "服务器新歌", level3 }])
   });
-  const client = rinnet.createClient({fetchImpl:server.fetchImpl});
-  assert.equal((await client.snapshot({...BINDING},"chart",null,async()=>{})).rating.best_rating_list[0].chart_constant,14.8);
+  const client = rinnet.createClient({ fetchImpl: server.fetchImpl });
+  assert.equal((await client.snapshot({ ...BINDING }, "chart", null, async () => {})).rating.best_rating_list[0].chart_constant, 14.8);
   level3 = "14,90";
-  assert.equal((await client.snapshot({...BINDING},"chart",null,async()=>{})).rating.best_rating_list[0].chart_constant,14.9);
-  assert.equal(server.calls.filter(c=>c.route==="api/game/ongeki/data/musicList").length,2);
-  const broken = rinnet.createClient({fetchImpl:snapshotServer({"api/game/ongeki/data/musicList":{http:503,body:ok([])}}).fetchImpl});
-  await assert.rejects(()=>broken.snapshot({...BINDING},"chart",null,async()=>{}),error=>{
-    assert.equal(error.code,"HTTP");
-    assert.match(rinnet.diagnosticText(error),/route=api\/game\/ongeki\/data\/musicList/);
+  assert.equal((await client.snapshot({ ...BINDING }, "chart", null, async () => {})).rating.best_rating_list[0].chart_constant, 14.9);
+  assert.equal(server.calls.filter(c => c.route === "api/game/ongeki/data/musicList").length, 2);
+  const broken = rinnet.createClient({ fetchImpl: snapshotServer({ "api/game/ongeki/data/musicList": { http: 503, body: ok([]) } }).fetchImpl });
+  await assert.rejects(() => broken.snapshot({ ...BINDING }, "chart", null, async () => {}), error => {
+    assert.equal(error.code, "HTTP");
+    assert.match(rinnet.diagnosticText(error), /route=api\/game\/ongeki\/data\/musicList/);
     return true;
   });
 });
