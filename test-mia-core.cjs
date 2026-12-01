@@ -383,5 +383,41 @@ assert.equal(core.selectBinding({ email: "o@x", password: "p" }).dataSource, "ot
   assert.equal(bind.kind, "notice");
   assert.match(bind.text, /bind/i);
 
+  // 双服合并分表：describeImage 与 generateMergedChart 参数拼装
+  assert.equal(
+    core.describeImage("mergedchart", { meta: { rating: 17.123, counts: { best: 50, new: 10, platinum: 50 }, top: [{ title: "VIIIbit Explorer", techScore: 1009000, allBreak: true, fullBell: true }] } }, "X 的双服合并分表"),
+    "X 的双服合并分表｜RATING 17.123 · 三榜 50/10/50 曲 · 榜首 VIIIbit Explorer 1009000 分 AB FB"
+  );
+  const origPersonalJob = core.personalJob;
+  const origRunCore = core.runCore;
+  try {
+    let capturedCore = null;
+    core.personalJob = async (cfg, binding, kind) => {
+      assert.equal(binding.dataSource, "rinnet");
+      assert.equal(kind, "chart");
+      return { playerData: { source: "rinnet", profile: { playerName: "Rin" }, rating: { best_rating_list: [] } } };
+    };
+    core.runCore = async (cfg, mode, job) => {
+      capturedCore = { mode, job };
+      return {
+        stdout: "OUTPUT_BASE64:merged.png:" + Buffer.from("pngdata").toString("base64") + "\n" +
+          'CHART_SUMMARY:{"rating":17.123,"counts":{"best":50,"new":10,"platinum":50}}\n',
+        stderr: "",
+      };
+    };
+    const img = await core.generateMergedChart({}, { email: "o@x", password: "pw" }, { dataSource: "rinnet", userId: "U", sessionId: "s1" }, "rinnet", () => {});
+    assert.equal(capturedCore.mode, "--job-stdin");
+    assert.equal(capturedCore.job.email, "o@x");
+    assert.equal(capturedCore.job.password, "pw");
+    assert.equal(capturedCore.job.playerData.source, "merged");
+    assert.equal(capturedCore.job.playerData.primarySource, "rinnet");
+    assert.equal(capturedCore.job.playerData.rinnet.source, "rinnet");
+    assert.equal(img.name, "merged.png");
+    assert.equal(img.meta.rating, 17.123);
+  } finally {
+    core.personalJob = origPersonalJob;
+    core.runCore = origRunCore;
+  }
+
   console.log("CORE_SMOKE_OK 导出项 " + Object.keys(core).length + " 个");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

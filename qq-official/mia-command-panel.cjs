@@ -33,9 +33,9 @@ const PANEL_ITEM_MAX = 20;   // 平台上限，一个面板最多 20 个元素
 const NAME_MAX = 14;         // 官方文档：约 7 个中文汉字
 const DESC_MAX = 30;         // 官方文档：约 15 个中文汉字
 const PANEL_COUNT_MAX = 20;  // 一个机器人最多 20 个面板
-// 命令总数超过平台 20 项上限；/取消 和 /状态仍可手动输入、仍在帮助中，
+// 命令总数超过平台 20 项上限；/取消、/状态 和 /删除别名 仍可手动输入、仍在帮助中，
 // 但不占发现面板的位置。手动传 exclude 时以调用方为准。
-const DEFAULT_EXCLUDE = Object.freeze(["cancel", "status"]);
+const DEFAULT_EXCLUDE = Object.freeze(["cancel", "status", "aliasdelete"]);
 
 // 面板备注：**不是给用户看的**，是给我们自己认领面板用的（列表接口不返回别的东西
 // 能区分「这个面板是不是我们建的」）。--register 就是靠它找到已存在的面板去改。
@@ -59,6 +59,7 @@ const DESCRIPTIONS = Object.freeze({
   bind: "跟着美亚绑定当前数据源",
   source: "选大饼或rinnet，美亚记着呢",
   chart: "B50 + N10 + P50 的分表",
+  mergedchart: "大饼与rinnet合并的B110分表",
   plate: "版本牌子完成度长图",
   song: "一首歌的全难度成绩图",
   songsearch: "按曲名线索找歌，不用绑定",

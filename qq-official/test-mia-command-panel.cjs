@@ -38,8 +38,9 @@ test("面板元素数量不超过平台上限", () => {
   assert.ok(items.length <= panel.PANEL_ITEM_MAX,
     "面板元素 " + items.length + " 个，超过上限 " + panel.PANEL_ITEM_MAX +
     "（命令多了要显式 exclude 几条，别指望平台收）");
-  assert.equal(items.length, Object.keys(COMMANDS).length - 2, "默认省略 /取消 和 /状态，给搜索留面板位置");
+  assert.equal(items.length, Object.keys(COMMANDS).length - 3, "默认省略 /取消、/状态 和 /删除别名，给 /合并分表 留面板位置");
   assert.ok(!items.some((item) => item.name === "/取消"));
+  assert.ok(items.some((item) => item.name === "/合并分表"));
 });
 
 test("每个元素都合乎平台的长度限制", () => {
@@ -116,7 +117,7 @@ test("还没建过：调 POST /v2/panels，且只挂指定群", async () => {
   assert.equal(create.body.scope, "group");
   assert.equal(create.body.target_type, "specific", "默认必须只挂指定群，不能全局推");
   assert.deepEqual(create.body.group_openids, ["GROUP_A", "GROUP_B"]);
-  assert.equal(create.body.panel.items.length, Object.keys(COMMANDS).length - 2);
+  assert.equal(create.body.panel.items.length, Object.keys(COMMANDS).length - 3);
   assert.equal(result.created, true);
 });
 
@@ -152,7 +153,7 @@ test("已经建过但内容变了：用 PUT 改内容（不动已关联的群）
   assert.ok(put, "应当发过 PUT");
   assert.equal(put.path, "/v2/panels/p_old");
   assert.ok(!transport.calls.some((c) => c.method === "POST"), "不该再建一个新的（面板名额只有 20 个）");
-  assert.equal(put.body.panel.items.length, Object.keys(COMMANDS).length - 2);
+  assert.equal(put.body.panel.items.length, Object.keys(COMMANDS).length - 3);
 });
 
 test("比对前要归一化：平台会去掉开头的斜杠、键序也不一样", () => {

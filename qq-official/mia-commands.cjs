@@ -55,6 +55,7 @@ const COMMANDS = Object.freeze({
   bind: "绑定",
   source: "设置数据源",
   chart: "分表",
+  mergedchart: "合并分表",
   plate: "牌子",
   song: "单曲",
   songsearch: "搜索歌曲",
@@ -81,6 +82,7 @@ const ALIASES = Object.freeze({
   source: ["设置数据源", "設定資料來源", "设置服务器", "数据源", "source"],
   // b110 = B50 + N10 + P50 正好 110 张，是分表的俗称
   chart: ["分表", "chart", "b50", "b110", "成绩图"],
+  mergedchart: ["合并分表", "合併分表", "合并b110", "合併b110", "双服分表", "雙服分表", "双服b110", "雙服b110", "mergedchart", "mergedb110"],
   plate: ["牌子", "plate", "完成度"],
   song: ["单曲", "song", "歌曲"],
   songsearch: ["搜索歌曲", "搜歌", "查歌", "songsearch"],
@@ -859,6 +861,7 @@ function createMiaCommands(options = {}) {
       case "bind": return handleBind(event);
       case "source": return handleSource(event, command.rest);
       case "chart": return runCapability(event, "chart", "", "", event.__target);
+      case "mergedchart": return runCapability(event, "mergedchart", "", "", event.__target);
       case "plate": return runCapability(event, "plate", command.rest, "", event.__target);
       case "song": return runCapability(event, "song", command.rest, "", event.__target);
       case "songsearch": return runCapability(event, "songsearch", command.rest);

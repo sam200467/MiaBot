@@ -800,6 +800,28 @@ async function generateChart(config, binding, onLine) {
   return { name: path.basename(outputPath), buffer, meta };
 }
 
+async function generateMergedChart(config, otogameBinding, rinnetBinding, primarySource, onLine) {
+  const rinnetJob = await coreCall("personalJob", config, rinnetBinding, "chart");
+  const result = await coreCall("runCore", config, "--job-stdin", {
+    email: otogameBinding.email,
+    password: otogameBinding.password,
+    playerData: {
+      source: "merged",
+      primarySource: primarySource === "rinnet" ? "rinnet" : "otogame",
+      rinnet: rinnetJob.playerData,
+    },
+    streamOutput: true,
+  }, 360000, onLine);
+  const meta = parseSummary(result.stdout, /^CHART_SUMMARY:(.+)$/m);
+  const streamed = result.stdout.match(/^OUTPUT_BASE64:([^:]+):(.+)$/m);
+  if (streamed) return { name: streamed[1], buffer: Buffer.from(streamed[2], "base64"), meta };
+  const outputPath = result.stdout.match(/^OUTPUT_FILE:(.+)$/m)?.[1]?.trim();
+  if (!outputPath || !fs.existsSync(outputPath)) throw new Error("分表核心未返回有效的图片数据");
+  const buffer = fs.readFileSync(outputPath);
+  try { fs.unlinkSync(outputPath); } catch {}
+  return { name: path.basename(outputPath), buffer, meta };
+}
+
 async function generateSongChart(config, binding, song, onLine) {
   const result = await runCore(config, "--song-job-stdin", {
     ...await personalJob(config, binding, "song", song.id),
@@ -915,7 +937,7 @@ function describeImage(kind, image, caption) {
   const marks = (item, sep = " ") => [item.allBreak ? "AB" : "", item.fullCombo ? "FC" : "", item.fullBell ? "FB" : ""].filter(Boolean).join(sep);
   const number = (value, digits) => (Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : null);
   try {
-    if (kind === "chart") {
+    if (kind === "chart" || kind === "mergedchart") {
       const counts = meta.counts || {};
       const top = Array.isArray(meta.top) ? meta.top[0] : null;
       const bits = [];
@@ -975,6 +997,7 @@ function describeImage(kind, image, caption) {
 const CAPABILITY_SPECS = Object.freeze([
   { name: "help", label: "功能清单", argHint: "不需要参数", needsBinding: false },
   { name: "chart", label: "B50 + N10 + P50 分表", argHint: "不需要参数", needsBinding: true },
+  { name: "mergedchart", label: "大饼 + rinnet 双服合并 B50 + N10 + P50 分表", argHint: "不需要参数", needsBinding: false },
   // argHint 后半句是给「有哪些牌子」这类问法兜底的：版本名是静态公共资料，
   // 留空参数程序就会把 11 个版本列出来。没有这句，模型会自己编一句「列不全」。
   { name: "plate", label: "版本牌子完成度图", argHint: "版本牌子名，如 闪击、赤击、想击；用户问有哪些版本牌子、或想查却说不出版本名时留空，程序会列出全部可选的版本", needsBinding: true },
@@ -1014,6 +1037,12 @@ let capabilityHints = Object.freeze({
     "TA 还没绑定过大饼账号，我手里没有 TA 的数据，查不了。",
     "TA 没绑过账号呀，我上哪儿给 TA 翻成绩去。",
   ],
+  mergedNeedBothNotice: "合并分表需要同时绑定大饼和 rinnet 两个服务器的账号，目前两边都还没绑定。",
+  mergedNeedOtogameNotice: "合并分表需要同时绑定大饼和 rinnet 账号；你还没绑定大饼，请先切换数据源到大饼并完成绑定。",
+  mergedNeedRinnetNotice: "合并分表需要同时绑定大饼和 rinnet 账号；你还没绑定 rinnet，请先切换数据源到 rinnet 并完成绑定。",
+  mergedTargetNeedBoth: "TA 还没绑定大饼和 rinnet 账号，无法生成双服合并分表。",
+  mergedTargetNeedOtogame: "TA 还没绑定大饼账号，无法生成双服合并分表。",
+  mergedTargetNeedRinnet: "TA 还没绑定 rinnet 账号，无法生成双服合并分表。",
   helpText: "发送 `/help` 查看 MiaBot 的功能清单。",
   chartInfoUsage: "请在曲名或 Song ID 后写明难度，例如 `id870 master`、`初音ミクの激唱 lunatic`。支持 BASIC / ADVANCED / EXPERT / MASTER / LUNATIC 及常用缩写。",
   // 查不到谱面、提示「是不是其实想查 id8015」时，后面那条照抄就能用的命令以它开头。
@@ -1121,6 +1150,33 @@ async function resolveCapability(config, userId, name, query, onLine = () => {},
       kind: "image", key: "chart", label: "正在生成 " + player + " 的分表", failText: "分表生成失败：",
       caption: escapeText(player) + " 的 B50 + N10 + P50 分表",
       run: () => coreCall("generateChart", config, binding, onLine),
+    };
+  }
+
+  if (spec.name === "mergedchart") {
+    const targetId = targetUserId ? String(targetUserId) : "";
+    const isOther = Boolean(targetId && targetId !== String(userId));
+    const subjectId = isOther ? targetId : String(userId);
+    const [otogameBinding, rinnetBinding] = await Promise.all([
+      coreCall("getBinding", config, subjectId, "otogame"),
+      coreCall("getBinding", config, subjectId, "rinnet"),
+    ]);
+    if (!otogameBinding && !rinnetBinding) {
+      return { kind: "notice", text: pickHint(isOther ? capabilityHints.mergedTargetNeedBoth : capabilityHints.mergedNeedBothNotice) };
+    }
+    if (!otogameBinding) {
+      return { kind: "notice", text: pickHint(isOther ? capabilityHints.mergedTargetNeedOtogame : capabilityHints.mergedNeedOtogameNotice) };
+    }
+    if (!rinnetBinding) {
+      return { kind: "notice", text: pickHint(isOther ? capabilityHints.mergedTargetNeedRinnet : capabilityHints.mergedNeedRinnetNotice) };
+    }
+    const primarySource = await coreCall("getDataSource", config, subjectId);
+    const mergedPlayer = (primarySource === "rinnet" ? rinnetBinding?.playerName : otogameBinding?.playerName)
+      || otogameBinding?.playerName || rinnetBinding?.playerName || "玩家";
+    return {
+      kind: "image", key: "mergedchart", label: "正在生成 " + mergedPlayer + " 的双服合并分表", failText: "双服合并分表生成失败：",
+      caption: escapeText(mergedPlayer) + " 的双服合并 B50 + N10 + P50 分表",
+      run: () => coreCall("generateMergedChart", config, otogameBinding, rinnetBinding, primarySource, onLine),
     };
   }
 
@@ -1351,6 +1407,7 @@ module.exports = {
   runCore,
   verifyAccount,
   generateChart,
+  generateMergedChart,
   generateSongChart,
   generateChartInfo,
   generateChartPreview,

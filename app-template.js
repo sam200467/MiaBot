@@ -67,9 +67,8 @@ const BROWSER_CANDIDATES = [
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ];
-// 4.2.7：/单曲 谱师栏收窄至 420px 并居中到技术分与 Chain 之间，最小缩字下限提高到 30px，
-// 避免长谱师名贴近或重叠左右列（同时包含 4.2.6 分表右下三行对齐与双击自动安装更新包）。
-const VERSION = "4.2.7-song-designer-truncate";
+// 4.2.8：新增大饼 + rinnet 双服合并 B110 分表（B50/N10/P50 取合并后最好成绩，其余功能不变）。
+const VERSION = "4.2.8-merged-chart";
 
 // 开发模式（node ongenki-exe.js 直跑）时用 cwd，exe 模式用 exe 所在目录；
 // GUI 会把核心解压到临时目录运行，用 ONGEKI_APP_DIR 指回 GUI 所在目录（配置文件放那里）
@@ -1444,6 +1443,192 @@ function buildLocalThemeData(jsonText, profile) {
   };
 }
 
+function positiveInt(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const n = Number(value);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+function mergedChartKey(rawItem, mappedItem) {
+  const difficultyId = Number(mappedItem.difficulty_id);
+  const songId = positiveInt(rawItem?.song_id, rawItem?.music_id, rawItem?.musicId, rawItem?.songId, mappedItem.songId);
+  if (songId !== null) return `id:${songId}:${difficultyId}`;
+  return `title:${themeNormalizeTitle(mappedItem.title)}|${themeNormalizeTitle(mappedItem.artist)}:${difficultyId}`;
+}
+
+function mergedComboRank(item) {
+  if (item.isAllBreak) return item.score >= 1010000 ? 3 : 2;
+  if (item.isFullCombo) return 1;
+  return 0;
+}
+
+function compareMergedNormal(a, b, primarySource) {
+  return (b.rating - a.rating) ||
+    (b.score - a.score) ||
+    (mergedComboRank(b) - mergedComboRank(a)) ||
+    (Number(Boolean(b.isFullBell)) - Number(Boolean(a.isFullBell))) ||
+    (b.constant - a.constant) ||
+    (Number(b._source === primarySource) - Number(a._source === primarySource));
+}
+
+function compareMergedPlatinum(a, b, primarySource) {
+  return (b.rating - a.rating) ||
+    (b.platinumScoreStar - a.platinumScoreStar) ||
+    (b.platinumScoreMax - a.platinumScoreMax) ||
+    (b.constant - a.constant) ||
+    (b.score - a.score) ||
+    (Number(b._source === primarySource) - Number(a._source === primarySource));
+}
+
+function borrowBetterJacket(winner, loser) {
+  if (!winner || !loser) return winner;
+  const winnerIsPlaceholder = typeof winner.jacketUrl === "string" && winner.jacketUrl.startsWith("data:image/svg+xml");
+  const loserHasRemote = typeof loser.jacketUrl === "string" && /^https?:\/\//i.test(loser.jacketUrl);
+  if (winnerIsPlaceholder && loserHasRemote) {
+    return {
+      ...winner,
+      jacketUrl: loser.jacketUrl,
+      jacketCacheKey: winner.jacketCacheKey || loser.jacketCacheKey || null,
+      songId: winner.songId ?? loser.songId ?? null,
+    };
+  }
+  return winner;
+}
+
+function mergeRatingList(otoItems, rinnetItems, limit, compare) {
+  const bestByChart = new Map();
+  for (const item of [...otoItems, ...rinnetItems]) {
+    const existing = bestByChart.get(item._mergeKey);
+    if (!existing) {
+      bestByChart.set(item._mergeKey, item);
+    } else if (compare(item, existing) < 0) {
+      bestByChart.set(item._mergeKey, borrowBetterJacket(item, existing));
+    } else {
+      bestByChart.set(item._mergeKey, borrowBetterJacket(existing, item));
+    }
+  }
+  return [...bestByChart.values()]
+    .sort(compare)
+    .slice(0, limit)
+    .map(({ _mergeKey, _source, ...clean }) => clean);
+}
+
+function parseLastPlayTimestamp(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  // 带显式时区（ISO-8601 Z 或 ±HH:MM）按 Date 解析并换算为本地展示格式
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const date = new Date(raw);
+    if (!Number.isFinite(date.getTime())) return null;
+    return {
+      ms: date.getTime(),
+      formatted: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}    ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
+    };
+  }
+  const direct = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (direct) {
+    const sec = direct[6] || "00";
+    const date = new Date(Number(direct[1]), Number(direct[2]) - 1, Number(direct[3]), Number(direct[4]), Number(direct[5]), Number(sec));
+    if (Number.isFinite(date.getTime())) {
+      return {
+        ms: date.getTime(),
+        formatted: `${direct[1]}-${direct[2]}-${direct[3]}    ${direct[4]}:${direct[5]}:${sec}`,
+      };
+    }
+  }
+  const numeric = Number(raw);
+  const date = Number.isFinite(numeric) && numeric > 0
+    ? new Date(numeric < 100000000000 ? numeric * 1000 : numeric)
+    : new Date(raw);
+  if (!Number.isFinite(date.getTime())) return null;
+  return {
+    ms: date.getTime(),
+    formatted: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}    ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
+  };
+}
+
+function pickLatestLastPlayTime(a, b) {
+  const pa = parseLastPlayTimestamp(a);
+  const pb = parseLastPlayTimestamp(b);
+  if (pa && pb) return pb.ms > pa.ms ? pb.formatted : pa.formatted;
+  if (pa) return pa.formatted;
+  if (pb) return pb.formatted;
+  return String(a || b || "").trim();
+}
+
+function mergeChartProfiles(otogameProfile, rinnetProfile, primarySource = "otogame") {
+  const primary = primarySource === "rinnet" ? rinnetProfile : otogameProfile;
+  const secondary = primarySource === "rinnet" ? otogameProfile : rinnetProfile;
+  return {
+    playerName: String(primary?.playerName || secondary?.playerName || "PLAYER").trim(),
+    level: Number.isFinite(Number(primary?.level)) ? Number(primary.level) : (Number(secondary?.level) || 0),
+    playCount: (Number(otogameProfile?.playCount) || 0) + (Number(rinnetProfile?.playCount) || 0),
+    lastPlayTime: pickLatestLastPlayTime(otogameProfile?.lastPlayTime, rinnetProfile?.lastPlayTime),
+    avatarUrl: primary?.avatarUrl || secondary?.avatarUrl || "",
+    dataSource: "merged",
+  };
+}
+
+function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rinnetProfile, primarySource = "otogame") {
+  let otoPayload;
+  try {
+    otoPayload = typeof otogameJsonText === "string" ? JSON.parse(otogameJsonText) : otogameJsonText;
+  } catch (e) {
+    throw new Error("大饼 RATING 数据不是有效 JSON: " + (e.message || e));
+  }
+  const catalogIndex = buildThemeCatalogIndex();
+  const oto = unwrapThemeRating(otoPayload);
+  const otoConstants = buildOtogameRemoteConstants(oto.best, oto.newest, oto.platinum);
+  const rin = unwrapThemeRating(rinnetRating);
+
+  const mapTagged = (items, source, constants, transform) => items.map((raw) => {
+    const mapped = mapThemeRatingItem(raw, catalogIndex, constants);
+    const adjusted = transform ? transform(mapped, raw) : mapped;
+    return { ...adjusted, _mergeKey: mergedChartKey(raw, adjusted), _source: source };
+  });
+
+  // 大饼 N10 的原始 rating 已除以 5（如 3084），rinnet N10 为截断到 0.005 的完整单曲 Rating（如 15420）。
+  // 合并前将大饼 N10 乘以 5 对齐到同一量纲，比较、卡片展示与总和除以 50 均精确一致。
+  const otoBest = mapTagged(oto.best, "otogame", otoConstants);
+  const otoNew = mapTagged(oto.newest, "otogame", otoConstants, (mapped) => ({
+    ...mapped,
+    rating: Math.round(mapped.rating * 5),
+  }));
+  const otoPlatinum = mapTagged(oto.platinum, "otogame", otoConstants);
+
+  const rinBest = mapTagged(rin.best, "rinnet", new Map());
+  const rinNew = mapTagged(rin.newest, "rinnet", new Map());
+  const rinPlatinum = mapTagged(rin.platinum, "rinnet", new Map());
+
+  const normalCompare = (a, b) => compareMergedNormal(a, b, primarySource);
+  const platinumCompare = (a, b) => compareMergedPlatinum(a, b, primarySource);
+
+  const best = mergeRatingList(otoBest, rinBest, 50, normalCompare);
+  const newest = mergeRatingList(otoNew, rinNew, 10, normalCompare);
+  const platinum = mergeRatingList(otoPlatinum, rinPlatinum, 50, platinumCompare);
+
+  const average50 = (rows) => Math.floor(rows.reduce((sum, item) => sum + item.rating, 0) / 50);
+  const bestRating = average50(best);
+  const bestNewRating = average50(newest);
+  const pScoreRating = average50(platinum);
+  const rating = bestRating + bestNewRating + pScoreRating;
+
+  const mergedProfile = mergeChartProfiles(otogameProfile, rinnetProfile, primarySource);
+  return {
+    generatedAt: new Date().toISOString(),
+    generatorName: "MiaBot · 双服合并",
+    profile: withAvatarFallback(mergedProfile),
+    summary: { rating, bestRating, bestNewRating, pScoreRating },
+    best,
+    new: newest,
+    platinum,
+  };
+}
+
 function ensureLocalThemeFiles() {
   if (cachedThemeDir && fs.existsSync(path.join(cachedThemeDir, "rating-chart", "renderer", "theme.html"))) return cachedThemeDir;
   if (!THEME_BUNDLE || typeof THEME_BUNDLE !== "object" || Array.isArray(THEME_BUNDLE)) {
@@ -1681,11 +1866,11 @@ async function localizeJackets(data) {
   return data;
 }
 
-async function renderLocalTheme(jsonText, profile) {
+async function renderLocalThemeData(themeData) {
   const themeDir = ensureLocalThemeFiles();
   const rendererDir = path.join(themeDir, "rating-chart", "renderer");
   const dataPath = path.join(rendererDir, "preview-data.js");
-  const data = await localizeJackets(buildLocalThemeData(jsonText, profile));
+  const data = await localizeJackets(themeData);
   fs.writeFileSync(dataPath, `window.__THEME_DATA__ = ${JSON.stringify(data)};\n`, "utf8");
 
   let browser = null;
@@ -1724,6 +1909,10 @@ async function renderLocalTheme(jsonText, profile) {
     }
     try { if (fs.existsSync(dataPath)) fs.rmSync(dataPath, { force: true }); } catch {}
   }
+}
+
+async function renderLocalTheme(jsonText, profile) {
+  return renderLocalThemeData(buildLocalThemeData(jsonText, profile));
 }
 
 function songTechnicalRank(score) {
@@ -3645,6 +3834,81 @@ async function runJobData(job) {
   if (!job || typeof job !== "object") throw new Error("任务参数格式无效");
   const fake = process.env.ONGEKI_FAKE === "1";
   const cfg = loadConfig();
+
+  if (job.playerData?.source === "merged") {
+    const rinnetData = job.playerData.rinnet;
+    if (!Array.isArray(rinnetData?.rating?.best_rating_list) || !rinnetData?.profile) {
+      throw new Error("rinnet 分表快照不完整");
+    }
+    console.log("[1/3] 读取大饼与 rinnet 玩家 RATING 数据…");
+    let otoJsonText;
+    let otoProfile;
+    if (job.playerData.otogame?.rating && job.playerData.otogame?.profile) {
+      otoJsonText = typeof job.playerData.otogame.rating === "string"
+        ? job.playerData.otogame.rating
+        : JSON.stringify({ data: job.playerData.otogame.rating });
+      otoProfile = { ...job.playerData.otogame.profile };
+    } else if (fake) {
+      otoJsonText = fs.existsSync(RATING_JSON_PATH) ? fs.readFileSync(RATING_JSON_PATH, "utf8") : fakeRatingJson();
+      otoProfile = {
+        playerName: "DEMO PLAYER",
+        level: 49,
+        playCount: 100,
+        lastPlayTime: "2026-01-01    12:00:00",
+        avatarUrl: DEFAULT_ONGEKI_AVATAR_URL,
+      };
+    } else {
+      const got = await getRatingData(cfg, job);
+      otoJsonText = got.text;
+      const d = got.data;
+      console.log(`  ✓ 大饼 B${d.best_rating_list.length} 曲 / N${d.best_new_rating_list.length} 曲 / P${d.p_score_rating_list.length} 曲`);
+      console.log("  正在读取 u.otogame 玩家档案…");
+      otoProfile = await getThemeProfile(got.idToken);
+      console.log(`  ✓ 大饼玩家 ${otoProfile.playerName} / Lv.${otoProfile.level} / 总游玩 ${otoProfile.playCount} 次`);
+    }
+
+    const primarySource = job.playerData.primarySource === "rinnet" ? "rinnet" : "otogame";
+    const mergedData = buildMergedThemeData(otoJsonText, otoProfile, rinnetData.rating, rinnetData.profile, primarySource);
+    const playerName = mergedData.profile.playerName;
+    console.log(`PLAYER_NAME:${playerName}`);
+    console.log(`  ✓ 合并完成 B${mergedData.best.length} 曲 / N${mergedData.new.length} 曲 / P${mergedData.platinum.length} 曲 / RATING ${(mergedData.summary.rating / 1000).toFixed(3)}`);
+
+    console.log("[2/3] 使用内置主题生成双服合并 B50/N10/P50 分表…");
+    const combined = await renderLocalThemeData(mergedData);
+
+    const outName = `音击双服合并分表_${safeFilePart(playerName)}_${timestamp()}.png`;
+    if (job.streamOutput) {
+      console.log(`[3/3] ✓ 已输出（${Math.round(combined.length / 1024)} KB）`);
+      console.log(`OUTPUT_BASE64:${outName}:${combined.toString("base64")}`);
+    } else {
+      const saveDir = job.saveDir || appDir;
+      fs.mkdirSync(saveDir, { recursive: true });
+      const outPath = path.join(saveDir, outName);
+      fs.writeFileSync(outPath, combined);
+      console.log(`[3/3] ✓ 已保存: ${outPath}（${Math.round(combined.length / 1024)} KB）`);
+      console.log(`OUTPUT_FILE:${outPath}`);
+    }
+    console.log(`CHART_SUMMARY:${JSON.stringify({
+      playerName,
+      level: mergedData.profile.level,
+      playCount: mergedData.profile.playCount,
+      rating: Math.round(mergedData.summary.rating) / 1000,
+      counts: {
+        best: mergedData.best.length,
+        new: mergedData.new.length,
+        platinum: mergedData.platinum.length,
+      },
+      top: mergedData.best.slice(0, 3).map((entry) => ({
+        title: entry?.title || "",
+        techScore: entry?.score ?? null,
+        rating: entry?.rating != null ? Math.round(entry.rating) / 1000 : null,
+        allBreak: entry?.isAllBreak === true,
+        fullBell: entry?.isFullBell === true,
+      })),
+    })}`);
+    console.log("JOB_DONE");
+    return;
+  }
 
   // [1] 获取数据（含登录）
   console.log("[1/3] 读取玩家 RATING 数据…");

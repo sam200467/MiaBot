@@ -173,7 +173,7 @@ const c2cEvent = (content, over = {}) => ({
 // 每次用例前后把被动过手脚的 core 函数恢复回去
 const PATCHED = ["getBinding", "saveBinding", "vaultCall", "verifyAccount",
   "getDataSource", "setDataSource", "getRinnetClient",
-  "generateChart", "generateSongChart", "generateChartInfo", "generateCompletionChart", "generateLevelChart"];
+  "generateChart", "generateMergedChart", "generateSongChart", "generateChartInfo", "generateCompletionChart", "generateLevelChart"];
 function stub(overrides = {}) {
   const original = {};
   for (const name of PATCHED) original[name] = core[name];
@@ -186,6 +186,7 @@ function stub(overrides = {}) {
     setDataSource: async () => {},
     getRinnetClient: () => { throw new Error("测试里不该创建真实 rinnet 客户端"); },
     generateChart: async () => ({ name: "chart.png", buffer: Buffer.from("png"), meta: {} }),
+    generateMergedChart: async () => ({ name: "merged-chart.png", buffer: Buffer.from("png"), meta: {} }),
     generateSongChart: async () => ({ name: "song.png", buffer: Buffer.from("png"), meta: {} }),
     generateChartInfo: async () => ({ name: "ci.png", buffer: Buffer.from("png"), meta: {} }),
     generateCompletionChart: async () => ({ name: "plate.png", buffer: Buffer.from("png"), meta: {} }),
@@ -1151,4 +1152,65 @@ test("/等级 开了 pagedImageInMarkdown：图、图注和翻页按钮合成一
     assert.equal(sent.filter((s) => s.kind === "image").length, 1, "退回单独发图");
     assert.match(md.at(-1).markdown, /^第 1\/3 页，点下面的按钮翻页/, "再补翻页消息");
   } finally { restore(); }
+});
+
+test("/合并分表：别名解析、缺任意一服绑定时的提示、双服已绑时出图与查群友", async () => {
+  for (const cmd of ["/合并分表", "/合并b110", "/合并B110", "/双服分表", "/双服b110", "#mergedb110"]) {
+    assert.equal(parseCommand(cmd)?.name, "mergedchart", cmd);
+  }
+  assert.equal(parseCommand("/b110")?.name, "chart", "原 /b110 保持不变");
+  assert.equal(parseCommand("/分表")?.name, "chart", "原 /分表 保持不变");
+
+  // 两边都未绑
+  await run({}, { getBinding: async () => null }, async ({ commands, sent }) => {
+    await commands.handleCommand(groupEvent("/合并分表"), parseCommand("/合并分表"));
+    assert.match(sent.at(-1).text, /大饼.*rinnet|两边/);
+  });
+
+  // 只绑了 rinnet，缺大饼
+  await run({}, {
+    getBinding: async (cfg, uid, src) => src === "rinnet" ? { userId: uid, dataSource: "rinnet", playerName: "R" } : null,
+  }, async ({ commands, sent }) => {
+    await commands.handleCommand(groupEvent("/合并b110"), parseCommand("/合并b110"));
+    assert.match(sent.at(-1).text, /大饼/);
+  });
+
+  // 只绑了大饼，缺 rinnet
+  await run({}, {
+    getBinding: async (cfg, uid, src) => src === "otogame" ? { userId: uid, dataSource: "otogame", playerName: "O", email: "a@b.c", password: "p" } : null,
+  }, async ({ commands, sent }) => {
+    await commands.handleCommand(groupEvent("/双服b110"), parseCommand("/双服b110"));
+    assert.match(sent.at(-1).text, /rinnet/i);
+  });
+
+  // 两边都已绑：主数据源为 rinnet，传参正确且发出合并分表图；查群友也按对方双服绑定处理
+  const calls = [];
+  await run({}, {
+    getDataSource: async (cfg, uid) => uid === "FRIEND" ? "otogame" : "rinnet",
+    getBinding: async (cfg, uid, src) => {
+      if (uid === "UNBOUND_FRIEND") return null;
+      if (src === "otogame") return { userId: uid, dataSource: "otogame", playerName: uid + "_大饼", email: "o@x", password: "p" };
+      if (src === "rinnet") return { userId: uid, dataSource: "rinnet", playerName: uid + "_Rin", sessionId: "s1" };
+      return null;
+    },
+    generateMergedChart: async (cfg, oto, rin, primary) => {
+      calls.push({ oto: oto.playerName, rin: rin.playerName, primary });
+      return { name: "merged.png", buffer: Buffer.from("png"), meta: { rating: 17.5 } };
+    },
+  }, async ({ commands, sent }) => {
+    await commands.handleCommand(groupEvent("/合并分表"), parseCommand("/合并分表"));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { oto: "U1_大饼", rin: "U1_Rin", primary: "rinnet" });
+    const img = sent.find((s) => s.kind === "image");
+    assert.ok(img);
+    assert.match(img.caption, /U1_Rin 的双服合并 B50 \+ N10 \+ P50 分表/);
+
+    await commands.handleCommand(groupEvent("/合并分表", { userId: "U2", __target: "UNBOUND_FRIEND" }), parseCommand("/合并分表"));
+    assert.match(sent.at(-1).text, /TA.*大饼.*rinnet|两边/);
+
+    await commands.handleCommand(groupEvent("/合并分表", { userId: "U3", __target: "FRIEND" }), parseCommand("/合并分表"));
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], { oto: "FRIEND_大饼", rin: "FRIEND_Rin", primary: "otogame" });
+    assert.match(sent.filter((s) => s.kind === "image").at(-1).caption, /FRIEND_大饼 的双服合并 B50 \+ N10 \+ P50 分表/);
+  });
 });

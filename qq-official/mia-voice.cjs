@@ -33,12 +33,13 @@ function miaHelp({ webSearch = false, quotedMessage = false, privateChat = true,
     "",
     "要先绑定的：",
     "/分表　B50 + N10 + P50 分表（/b110 美亚也认）",
+    "/合并分表　把大饼和 rinnet 两个服务器的成绩合并成一张 B110 分表（/合并b110、/双服b110 也认）",
     "/牌子 <版本>　版本牌子完成度长图，比如 /牌子 闪击；记不清版本名就只发 /牌子",
     "/单曲 <曲名或ID>　一首歌的全难度成绩图",
     "/等级 <14/14+/14.1/ABFB> [页码]　等级成绩长图",
     // 2026-09-22 去掉 /允许查询 之后就是「绑过就能被查」，但清单一直没写怎么查。
     // 只认本条消息真 @ 到的人（mia-entry 的 pickTarget）。
-    "这四样在指令后面再 @ 一位群友，就是查 TA 的（TA 得自己绑过）",
+    "这五样在指令后面再 @ 一位群友，就是查 TA 的（TA 得自己绑过）",
     "",
     "不用绑定的：",
     "/搜索歌曲 <线索>　模糊找歌，列出各难度已知定数；支持部分曲名、别名和ID，加 --page 2 翻页",
@@ -97,6 +98,12 @@ const MIA_HINTS = Object.freeze({
     "TA 当前选的数据源还没绑账号呀，先把 TA 叫来发 /绑定 吧～",
     "这边翻不了——TA 还没绑定当前数据源呢，也可以让 TA 用 /设置数据源 切回绑好的那边。",
   ],
+  mergedNeedBothNotice: "合并分表要同时绑好大饼和 rinnet 两个账号哦～现在两边都还没绑，先用 /设置数据源 切过去分别 /绑定 吧。",
+  mergedNeedOtogameNotice: "合并分表要大饼和 rinnet 两边都绑好哦～你这边还差大饼没绑，先发 /设置数据源 大饼，再 /绑定 就好啦。",
+  mergedNeedRinnetNotice: "合并分表要大饼和 rinnet 两边都绑好哦～你这边还差 rinnet 没绑，先发 /设置数据源 rinnet，再 /绑定 就好啦。",
+  mergedTargetNeedBoth: "TA 大饼和 rinnet 两边都还没绑定呢，美亚拼不出 TA 的双服合并分表呀。",
+  mergedTargetNeedOtogame: "TA 还没绑定大饼账号呢，两边都绑好才能查 TA 的双服合并分表哦。",
+  mergedTargetNeedRinnet: "TA 还没绑定 rinnet 账号呢，两边都绑好才能查 TA 的双服合并分表哦。",
 
   // 未绑定。每一条都要提醒用户按流程走，并手动撤回群里的凭据消息。
   bindNotice: [
