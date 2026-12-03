@@ -338,7 +338,7 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   const otoJson = JSON.stringify({ data: { best_rating_list: otoBest, best_new_rating_list: otoNew, p_score_rating_list: otoPlatinum } });
   const mergedOtoPrimary = app.buildMergedThemeData(otoJson, otoProfile, rinnetRating, rinProfile, "otogame");
 
-  assert.equal(mergedOtoPrimary.generatorName, "MiaBot · 双服合并");
+  assert.equal(mergedOtoPrimary.generatorName, "MiaBot · 双服");
   assert.equal(mergedOtoPrimary.profile.playerName, "大饼玩家");
   assert.equal(mergedOtoPrimary.profile.level, 120);
   assert.equal(mergedOtoPrimary.profile.playCount, 450, "总游玩次数两服相加");
@@ -420,5 +420,5 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   assert.equal(summary.playCount, 450);
   assert.deepEqual(summary.counts, { best: 50, new: 10, platinum: 50 });
   assert.equal(summary.top[0].title, "VIIIbit Explorer");
-  assert.equal(app.captured.merged.generatorName, "MiaBot · 双服合并");
+  assert.equal(app.captured.merged.generatorName, "MiaBot · 双服");
 });

@@ -683,7 +683,16 @@ function createMiaCommands(options = {}) {
             });
             reply = T.bindSuccess(core.escapeDiscordText(playerName));
           } catch (error) {
-            reply = T.bindFailed(core.safeError(error));
+            const reason = core.safeError(error);
+            if (/^(?:登录失败[:：])|邮箱或密码错误|密码错误|账号或密码/.test(reason)) {
+              reply = T.bindFailed(reason);
+            } else if (/二次验证|绑定游戏卡片/.test(reason)) {
+              reply = T.bindOtherFailed(reason);
+            } else if (/超时|fetch failed|网络|建连|ECONN|ETIMEDOUT|ENOTFOUND|UND_ERR|自动登录失败|获取数据失败|HTTP 5\d\d/i.test(reason)) {
+              reply = T.bindNetworkFailed(reason);
+            } else {
+              reply = T.bindFailed(reason);
+            }
           } finally {
             secret = "";             // 明文密码的生命到此为止
             // 必须在最终提示发出**之前**结束会话。发送要经过限流/网络，期间用户若再说一句，

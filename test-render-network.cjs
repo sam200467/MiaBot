@@ -9,7 +9,7 @@ test.after(()=>{assert.ok(fs.realpathSync(cache).startsWith(fs.realpathSync(outp
 const file=path.join(__dirname,"app-template.js"),loaded=new Module(file,module);
 loaded.filename=file;loaded.paths=module.paths;
 let source=fs.readFileSync(file,"utf8").replace("const JACKET_DOWNLOAD_BUDGET_MS = 20000;","const JACKET_DOWNLOAD_BUDGET_MS = 250;");
-loaded._compile(source.slice(0,source.lastIndexOf("\nmain().catch"))+"\nmodule.exports={downloadJacket,localizeJackets,fetchWithTimeout,CDP,captureChartPreview,captureLevelScoreImage,captureConstantTableImage};",file);
+loaded._compile(source.slice(0,source.lastIndexOf("\nmain().catch"))+"\nmodule.exports={downloadJacket,localizeJackets,fetchWithTimeout,fetchWithRetry,CDP,launchEdge,killBrowser,captureChartPreview,captureLevelScoreImage,captureConstantTableImage};",file);
 const app=loaded.exports;
 async function stalledServer() {
   let requests=0;
@@ -170,4 +170,93 @@ test("定数表的曲绘由本地缓存接管：命中的用本地文件，缺�
     assert.match(hit.jacketUrl,/^file:.*6001\.webp$/);
     assert.match(miss.jacketUrl,/^data:image\//);
   } finally {await server.close();}
+});
+
+test("fetchWithTimeout 透出底层网络错误原因，fetchWithRetry 对瞬时网络故障自动重试成功",async()=>{
+  // 1) 未监听端口：暴露 ECONNREFUSED，不再只剩笼统的 fetch failed
+  const probe=http.createServer();
+  await new Promise(resolve=>probe.listen(0,"127.0.0.1",resolve));
+  const deadPort=probe.address().port;
+  await new Promise(resolve=>probe.close(resolve));
+  await assert.rejects(
+    ()=>app.fetchWithTimeout(`http://127.0.0.1:${deadPort}/test`,{},2000),
+    /ECONNREFUSED|网络失败/
+  );
+
+  // 2) 首次连接中途断开（ECONNRESET），第二次正常返回 200
+  let attempts=0;
+  const flaky=http.createServer((req,res)=>{
+    attempts++;
+    if(attempts===1){req.socket.destroy();return;}
+    res.writeHead(200,{"Content-Type":"application/json"});
+    res.end(JSON.stringify({ok:true,attempts}));
+  });
+  await new Promise(resolve=>flaky.listen(0,"127.0.0.1",resolve));
+  try {
+    const data=await app.fetchWithRetry(
+      `http://127.0.0.1:${flaky.address().port}/flaky`,
+      {},
+      {timeoutMs:2000,retries:2,retryDelayMs:30,label:"测试重试"},
+      r=>r.json()
+    );
+    assert.deepEqual(data,{ok:true,attempts:2});
+  } finally {
+    flaky.closeAllConnections();
+    await new Promise(resolve=>flaky.close(resolve));
+  }
+});
+
+test("CDP 支持事件订阅与单行超时提示，并能用 Fetch.enable 拦截 302 OAuth 回调而不触达目标站点",async()=>{
+  // 1) 单行超时描述，避免多行脚本被日志截断成 (() => {
+  const fakeCdp=new app.CDP("ws://127.0.0.1/unused");
+  fakeCdp.evaluate=async()=>null;
+  await assert.rejects(
+    ()=>fakeCdp.waitFor("(() => {\n  return false;\n})()",40,15,"加载测试表单"),
+    /等待超时: 加载测试表单/
+  );
+  await assert.rejects(
+    ()=>fakeCdp.waitFor("(() => {\n  return false;\n})()",40,15),
+    (err)=>{assert.ok(!err.message.includes("\n"),"超时信息不能换行");return /return false/.test(err.message);}
+  );
+
+  // 2) 真实无头浏览器验证：本地 302 跳往 u.otogame.net/auth/callback 时被 CDP 拦截并本地返回 200
+  const redirector=http.createServer((_req,res)=>{
+    res.writeHead(302,{Location:"https://u.otogame.net/auth/callback?code=UNIT_CODE&state=UNIT_STATE"});
+    res.end();
+  });
+  await new Promise(resolve=>redirector.listen(0,"127.0.0.1",resolve));
+  let b=null,cdp=null;
+  try {
+    b=await app.launchEdge({headless:true});
+    cdp=new app.CDP(b.wsUrl);
+    await cdp.connect();
+    let captured="";
+    cdp.on("Fetch.requestPaused",(params)=>{
+      captured=params?.request?.url||"";
+      cdp.send("Fetch.fulfillRequest",{
+        requestId:params.requestId,
+        responseCode:200,
+        responseHeaders:[{name:"Content-Type",value:"text/html; charset=utf-8"}],
+        body:Buffer.from("<!doctype html><title>Captured</title>").toString("base64"),
+      }).catch(()=>{});
+    });
+    await cdp.send("Fetch.enable",{
+      patterns:[{urlPattern:"*://*.otogame.net/auth/callback*",requestStage:"Request"}],
+    });
+    await cdp.navigate(`http://127.0.0.1:${redirector.address().port}/go`);
+    const u=new URL(captured);
+    assert.equal(u.hostname,"u.otogame.net");
+    assert.equal(u.pathname,"/auth/callback");
+    assert.equal(u.searchParams.get("code"),"UNIT_CODE");
+    assert.equal(u.searchParams.get("state"),"UNIT_STATE");
+  } finally {
+    if(cdp) cdp.close();
+    if(b){
+      app.killBrowser(b.proc);
+      await new Promise(r=>setTimeout(r,300));
+      try{fs.rmSync(b.userDataDir,{recursive:true,force:true,maxRetries:5,retryDelay:100});}catch{}
+    }
+    redirector.closeAllConnections();
+    await new Promise(resolve=>redirector.close(resolve));
+  }
 });

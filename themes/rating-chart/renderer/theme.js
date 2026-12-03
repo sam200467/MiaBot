@@ -165,10 +165,26 @@
     // separator.style.width = `${right - left}px`;
   }
 
+  function fitFooterText() {
+    const generator = $("generator-name");
+    const playCount = $("play-count");
+    if (!generator || !playCount) return;
+    generator.style.removeProperty("font-size");
+    let size = Number.parseFloat(getComputedStyle(generator).fontSize);
+    if (!Number.isFinite(size) || size <= 0) return;
+    const floor = Math.min(size, 48);
+    const limitRight = Math.floor(playCount.getBoundingClientRect().left) - 36;
+    while (generator.getBoundingClientRect().right > limitRight && size > floor) {
+      size -= 2;
+      generator.style.fontSize = `${size}px`;
+    }
+  }
+
   function refreshThemeLayout() {
     layoutPlayerIdentity();
     fitPlatinumCardText();
     layoutRatingSeparator();
+    fitFooterText();
   }
 
   // CSS 实时调试器保存或临时应用样式后调用，重新计算依赖实际文字宽度的布局。

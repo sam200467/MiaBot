@@ -112,6 +112,40 @@ function normalizeScores(raw, expectedSongId) {
       platinumScoreStar: Math.min(5, Math.max(0, Number(row.platinumScoreStar) || 0)) };
   });
 }
+function normalizeExportScores(raw) {
+  const rows = unwrap(raw);
+  if (!Array.isArray(rows)) fail("FORMAT", "rinnet 的全量成绩导出格式与预期不同，这次先不出图，需要适配后再试。");
+  const valid = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const musicId = Number(row.musicId);
+    if (!Number.isSafeInteger(musicId) || musicId <= 0) continue;
+    const song = byId.get(musicId);
+    let difficulty = Number(row.level);
+    // 部分导出/迁移记录里白谱难度记作 4（对应曲目文件下标 4），仅对曲库确认为白谱的曲目归一化为 10
+    if (difficulty === 4 && song?.isLunatic) difficulty = 10;
+    if (![0, 1, 2, 3, 10].includes(difficulty)) continue;
+    // 解锁未游玩或中途退赛的记录 techScoreMax 可能为 null 或负数，按 0 分（未游玩）处理
+    const rawScore = row.techScoreMax == null || row.techScoreMax === "" ? 0 : Number(row.techScoreMax);
+    if (!Number.isInteger(rawScore) || rawScore > 1010000) continue;
+    const score = rawScore < 0 ? 0 : rawScore;
+    const boolean = value => value === true || value === 1;
+    valid.push({
+      musicId,
+      difficulty,
+      techScoreMax: score,
+      isAllBreak: score > 0 && boolean(row.isAllBreak ?? row.isAllBreake),
+      isFullCombo: score > 0 && boolean(row.isFullCombo),
+      isFullBell: score > 0 && boolean(row.isFullBell),
+      platinumScoreMax: Math.max(0, Number(row.platinumScoreMax) || 0),
+      platinumScoreStar: score > 0 ? Math.min(5, Math.max(0, Number(row.platinumScoreStar) || 0)) : 0,
+    });
+  }
+  if (rows.length > 0 && valid.length === 0) {
+    fail("FORMAT", "rinnet 返回了无法核对的成绩，这次先不出图啦。");
+  }
+  return valid;
+}
 function recordRow(score) {
   const song = byId.get(score.musicId);
   // Completion/level charts are defined by the local catalog; historical or
@@ -342,7 +376,7 @@ function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
       if (!Array.isArray(exported?.userMusicDetailList)) fail("FORMAT", "rinnet 的全量成绩导出格式与预期不同，这次先不出图，需要适配后再试。");
       const accessCode = exported.userData?.accessCode;
       if (accessCode != null && normalizeCardNumber(accessCode) !== binding.cardNumber) fail("CARD_CHANGED", "导出的成绩与绑定卡不一致，请确认 rinnet 默认卡后再试。");
-      result.records = normalizeScores(exported.userMusicDetailList).map(recordRow).filter(Boolean);
+      result.records = normalizeExportScores(exported.userMusicDetailList).map(recordRow).filter(Boolean);
     }
     // Do not silently use a different default card if it changed during fetching.
     await checkCard();
@@ -350,4 +384,4 @@ function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
   }
   return { login, totp, cards, bind, snapshot, close: () => dispatcher?.close() };
 }
-module.exports = { createClient, RinnetError, diagnosticText, normalizeCardNumber, findCard, cardsFrom, normalizeProfile, normalizeScores, ratingData, technicalRating };
+module.exports = { createClient, RinnetError, diagnosticText, normalizeCardNumber, findCard, cardsFrom, normalizeProfile, normalizeScores, normalizeExportScores, ratingData, technicalRating };

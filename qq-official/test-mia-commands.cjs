@@ -1214,3 +1214,31 @@ test("/合并分表：别名解析、缺任意一服绑定时的提示、双服�
     assert.match(sent.filter((s) => s.kind === "image").at(-1).caption, /FRIEND_大饼 的双服合并 B50 \+ N10 \+ P50 分表/);
   });
 });
+
+test("绑定失败文案：区分账号密码错误、网络波动与二次验证等其他原因", async () => {
+  const triggerBindFail = async (message) => {
+    let finalReply = "";
+    await run({}, {
+      verifyAccount: async () => { throw new Error(message); },
+    }, async ({ commands, sent }) => {
+      await commands.handleCommand(c2cEvent("/绑定"), parseCommand("/绑定"));
+      await commands.continueSession(c2cEvent("me@example.com"), "me@example.com");
+      await commands.continueSession(c2cEvent("pw"), "pw");
+      await new Promise((r) => setTimeout(r, 40));
+      finalReply = sent.at(-1).text;
+    });
+    return finalReply;
+  };
+
+  const badCred = await triggerBindFail("登录失败: 邮箱或密码错误（代码 1）");
+  assert.match(badCred, /没对上/);
+  assert.match(badCred, /检查一下账号和密码/);
+
+  const netErr = await triggerBindFail("自动登录失败: 后台自动登录失败（本页不会打开浏览器）: 连接 u.otogame.net 建连超时（UND_ERR_CONNECT_TIMEOUT）（代码 1）");
+  assert.match(netErr, /连不太上/);
+  assert.match(netErr, /通常不是账号密码错了/);
+
+  const twoFaErr = await triggerBindFail("该账号开启了二次验证，当前版本暂不支持自动输入验证码（代码 1）");
+  assert.match(twoFaErr, /没能完成/);
+  assert.doesNotMatch(twoFaErr, /检查一下账号和密码/);
+});

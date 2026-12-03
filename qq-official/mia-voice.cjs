@@ -260,6 +260,8 @@ const MIA_TEMPLATES = Object.freeze({
     "绑定过的账号，群友 @ 美亚也能查你的成绩哦。",
   bindGroupSuccess: (playerName) => "绑好啦～美亚认得你了，" + playerName + "。",
   bindFailed: (reason) => "呜喵，没对上……" + reason + "\n检查一下账号和密码，再发 /绑定 重新来过吧。",
+  bindNetworkFailed: (reason) => "呜喵，大饼那边这会儿连不太上……" + reason + "\n这通常不是账号密码错了，稍等一会儿再发 /绑定 试试吧。",
+  bindOtherFailed: (reason) => "呜喵，这次绑定没能完成……" + reason + "\n处理好之后再发 /绑定 试试吧。",
   bindQueueBusy: "美亚两只手都占满啦……等一下下，再发 /绑定 找我。",
   bindAlreadyVerifying: "同一次验证已经在跑啦，别再塞一份——等美亚把结果拿回来。",
 

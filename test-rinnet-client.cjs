@@ -219,6 +219,36 @@ test("成绩行校验：难度、分数区间、目标曲目不符都拒绝出�
   assert.throws(() => rinnet.normalizeScores(ok({ not: "array" })), /成绩格式变了/);
 });
 
+test("全量导出成绩容错：白谱 level=4 归一化为 10，空分/负分按未游玩处理，跳过异常行但全毁时仍报错", () => {
+  const rows = rinnet.normalizeExportScores(ok([
+    { musicId: 870, level: 3, techScoreMax: 1008000, isAllBreak: true, isFullBell: true, platinumScoreStar: 4 },
+    // 8015（Gate of Doom 白谱）：部分导出中 level 记为 4，应归一化为 10
+    { musicId: 8015, level: 4, techScoreMax: 1005000, isFullBell: true },
+    // 解锁未游玩 / 退赛记录：techScoreMax 为 null 或 -1，按 0 分处理且不带灯
+    { musicId: 870, level: 2, techScoreMax: null, isAllBreak: true, platinumScoreStar: 3 },
+    { musicId: 870, level: 1, techScoreMax: -1, isFullBell: true },
+    // 异常/自制/教学行：不应拖垮整张 /等级 或 /牌子
+    { musicId: 0, level: 0, techScoreMax: 1000000 },
+    { musicId: 870, level: 4, techScoreMax: 990000 }, // 非白谱曲目的 level=4 跳过
+    { musicId: 999999, level: 5, techScoreMax: 990000 },
+    { musicId: 870, level: 0, techScoreMax: 1010001 },
+  ]));
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].musicId, 870);
+  assert.equal(rows[0].difficulty, 3);
+  assert.equal(rows[0].techScoreMax, 1008000);
+  assert.equal(rows[1].musicId, 8015);
+  assert.equal(rows[1].difficulty, 10, "白谱曲目的 level=4 应归一化为 10");
+  assert.equal(rows[1].techScoreMax, 1005000);
+  assert.equal(rows[2].techScoreMax, 0);
+  assert.equal(rows[2].isAllBreak, false);
+  assert.equal(rows[2].platinumScoreStar, 0);
+  assert.equal(rows[3].techScoreMax, 0);
+  assert.equal(rows[3].isFullBell, false);
+  assert.deepEqual(rinnet.normalizeExportScores(ok([])), [], "空数组合法（新卡无游玩记录）");
+  assert.throws(() => rinnet.normalizeExportScores(ok([{ broken: true }])), /无法核对的成绩/, "全部不可识别说明接口格式真变了");
+});
+
 test("登录：密码直通、两步验证分流、凭据不全拒绝", async () => {
   const server = fakeServer({ "api/auth/signin": ok(ACCOUNT) });
   const client = rinnet.createClient({ fetchImpl: server.fetchImpl });

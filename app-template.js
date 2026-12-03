@@ -15,14 +15,22 @@ const os = require("node:os");
 const { spawn, execSync } = require("node:child_process");
 const readline = require("node:readline/promises");
 const { pathToFileURL } = require("node:url");
-const { ProxyAgent } = require("undici");
+const { fetch: undiciFetch, Agent, ProxyAgent } = require("undici");
+const originalGlobalFetch = globalThis.fetch;
 
 // 代理支持：Discord 版 GUI 通过 ONGEKI_HTTPS_PROXY / ONGEKI_HTTP_PROXY 传入本地 HTTP 代理；
 // 无代理环境（旧版 GUI、直接运行）保持原有直连行为。
+// Node 22 的内置全局 fetch 会忽略外部 npm undici 的 dispatcher，这里统一使用 undici.fetch。
+const CONNECT_TIMEOUT_MS = 12000;
+const directDispatcher = new Agent({ connectTimeout: CONNECT_TIMEOUT_MS });
 const proxyEnv = process.env.ONGEKI_HTTPS_PROXY || process.env.ONGEKI_HTTP_PROXY || "";
 let proxyDispatcher = null;
 if (proxyEnv) {
-  try { proxyDispatcher = new ProxyAgent(proxyEnv); } catch { proxyDispatcher = null; }
+  try {
+    proxyDispatcher = new ProxyAgent({ uri: proxyEnv, connectTimeout: CONNECT_TIMEOUT_MS });
+  } catch {
+    try { proxyDispatcher = new ProxyAgent(proxyEnv); } catch { proxyDispatcher = null; }
+  }
 }
 function isLoopbackUrl(url) {
   try {
@@ -67,8 +75,9 @@ const BROWSER_CANDIDATES = [
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ];
-// 4.2.9：/合并分表 与单服 rinnet /分表 优先采用本地曲库定数重算单曲 Rating 并重排，曲库外新歌自动回退服务器定数；单服大饼 /分表 与其他功能不变。
-const VERSION = "4.2.9-local-constants";
+// 4.2.11：修复弱网/高丢包环境下 u.otogame.net 回调页加载超时问题（CDP 拦截 OAuth 回调后直接用 API 换令牌），
+// 为大饼只读接口增加自动重试与底层网络错误原因透出，修复 Node 22 下 ProxyAgent 生效问题，并补全等待超时阶段诊断。
+const VERSION = "4.2.11-otogame-callback-retry";
 
 // 开发模式（node ongenki-exe.js 直跑）时用 cwd，exe 模式用 exe 所在目录；
 // GUI 会把核心解压到临时目录运行，用 ONGEKI_APP_DIR 指回 GUI 所在目录（配置文件放那里）
@@ -83,6 +92,35 @@ const RATING_JSON_PATH = path.join(appDir, "ongeki-rating.json");
 /* ------------------------------------------------------------------ */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function formatFetchCause(cause) {
+  if (!cause) return "";
+  const code = typeof cause.code === "string" ? cause.code.trim() : "";
+  const msg = typeof cause.message === "string" ? cause.message.trim() : "";
+  if (code && msg && msg !== code && !msg.includes(code)) return `${code}: ${msg}`;
+  return code || msg;
+}
+
+function isRetryableNetworkError(error) {
+  if (!error) return false;
+  if (error.retryable === true) return true;
+  const code = error.cause?.code || error.code || "";
+  if ([
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_SOCKET",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "EPIPE",
+    "EAI_AGAIN",
+    "ENOTFOUND",
+    "ECONNREFUSED",
+  ].includes(code)) {
+    return true;
+  }
+  return /(?:fetch failed|超时或被网络中止|建连超时|网络失败|ECONNRESET|ETIMEDOUT|UND_ERR_)/i.test(String(error.message || ""));
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, consume) {
   const controller = new AbortController();
   let timedOut = false;
@@ -96,26 +134,69 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, consume) {
   });
   try {
     const finalOptions = { ...options, signal: controller.signal };
-    // 外网请求走代理（本机 Edge 调试端口等回环地址除外）
-    if (proxyDispatcher && !isLoopbackUrl(url)) finalOptions.dispatcher = proxyDispatcher;
+    // 外网请求走 undici dispatcher（代理或带建连超时的直连池；本机 Edge 调试端口等回环地址除外）
+    if (!isLoopbackUrl(url)) {
+      finalOptions.dispatcher = proxyDispatcher || directDispatcher;
+    }
     // 正文读取也必须在截止时间内，收到响应头不代表下载完成。
+    // 若单测替身覆写了 globalThis.fetch 则尊重替身，正常运行统一走 undiciFetch 以使 dispatcher 生效。
+    const fetchImpl = globalThis.fetch !== originalGlobalFetch ? globalThis.fetch : undiciFetch;
     return await Promise.race([deadline, (async () => {
-      const response = await fetch(url, finalOptions);
+      const response = await fetchImpl(url, finalOptions);
       return consume ? await consume(response) : response;
     })()]);
   } catch (e) {
     const cause = e?.cause;
+    let host = "网络服务";
+    try { host = new URL(url).host; } catch {}
     const abortLike = e?.name === "AbortError" || cause?.name === "AbortError" ||
       /(?:operation was aborted|operation was canceled|request aborted)/i.test(String(e?.message || e));
     if (timedOut || abortLike) {
-      let host = "网络服务";
-      try { host = new URL(url).host; } catch {}
-      throw new Error(`连接 ${host} 超时或被网络中止（等待 ${Math.round(timeoutMs / 1000)} 秒）`);
+      const err = new Error(`连接 ${host} 超时或被网络中止（等待 ${Math.round(timeoutMs / 1000)} 秒）`);
+      err.retryable = true;
+      err.cause = cause || e;
+      throw err;
+    }
+    const causeCode = cause?.code || "";
+    if (causeCode === "UND_ERR_CONNECT_TIMEOUT" || causeCode === "ETIMEDOUT") {
+      const err = new Error(`连接 ${host} 建连超时（${causeCode}）`);
+      err.retryable = true;
+      err.cause = cause;
+      throw err;
+    }
+    const causeText = formatFetchCause(cause);
+    if (/^fetch failed$/i.test(String(e?.message || "").trim())) {
+      const err = new Error(causeText ? `请求 ${host} 网络失败（${causeText}）` : `请求 ${host} 网络失败（fetch failed）`);
+      err.retryable = true;
+      err.cause = cause || e;
+      throw err;
     }
     throw e;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchWithRetry(url, options = {}, retryOptions = {}, consume) {
+  const timeoutMs = retryOptions.timeoutMs ?? 25000;
+  const retries = retryOptions.retries ?? 2;
+  const retryDelayMs = retryOptions.retryDelayMs ?? 600;
+  const label = retryOptions.label || "";
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fetchWithTimeout(url, options, timeoutMs, consume);
+    } catch (e) {
+      lastError = e;
+      if (attempt >= retries || !isRetryableNetworkError(e)) throw e;
+      const waitMs = retryDelayMs * (attempt + 1);
+      if (label) {
+        console.log(`  [${label}] 网络波动（${e.message || e}），${waitMs}ms 后第 ${attempt + 2}/${retries + 1} 次重试…`);
+      }
+      await sleep(waitMs);
+    }
+  }
+  throw lastError;
 }
 
 // 非交互模式（管道/无 TTY）下跳过提问，用默认值
@@ -177,7 +258,17 @@ class CDP {
     this.ws = null;
     this.id = 0;
     this.pending = new Map();
+    this.listeners = new Map();
     this.commandTimeoutMs = commandTimeoutMs;
+  }
+
+  on(method, handler) {
+    if (!this.listeners.has(method)) this.listeners.set(method, new Set());
+    this.listeners.get(method).add(handler);
+  }
+
+  off(method, handler) {
+    this.listeners.get(method)?.delete(handler);
   }
 
   async connect() {
@@ -200,6 +291,12 @@ class CDP {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(`CDP 错误: ${msg.error.message}`));
         else resolve(msg.result);
+        return;
+      }
+      if (msg.method && this.listeners.has(msg.method)) {
+        for (const fn of [...this.listeners.get(msg.method)]) {
+          try { fn(msg.params); } catch {}
+        }
       }
     });
   }
@@ -245,14 +342,17 @@ class CDP {
     await sleep(1000);
   }
 
-  async waitFor(expression, timeoutMs, intervalMs) {
+  async waitFor(expression, timeoutMs, intervalMs, label = "") {
     const start = Date.now();
     for (;;) {
       try {
         const v = await this.evaluate(expression);
         if (v) return v;
       } catch {}
-      if (Date.now() - start > timeoutMs) throw new Error("等待超时: " + expression.slice(0, 80));
+      if (Date.now() - start > timeoutMs) {
+        const detail = label || expression.replace(/\s+/g, " ").trim().slice(0, 80);
+        throw new Error("等待超时: " + detail);
+      }
       await sleep(intervalMs);
     }
   }
@@ -267,6 +367,7 @@ class CDP {
 
   close() {
     this.rejectPending("浏览器连接已关闭");
+    this.listeners.clear();
     try { this.ws?.close(); } catch {}
   }
 }
@@ -432,28 +533,28 @@ function describeApiFailure(status, text) {
 }
 
 async function apiRating(token) {
-  return fetchWithTimeout(RATING_URL, {
+  return fetchWithRetry(RATING_URL, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-  }, 30000, async res => ({ status: res.status, text: await res.text() }));
+  }, { timeoutMs: 25000, retries: 2, label: "读取大饼 RATING" }, async res => ({ status: res.status, text: await res.text() }));
 }
 
 async function apiProfile(token) {
-  return fetchWithTimeout(PROFILE_URL, {
+  return fetchWithRetry(PROFILE_URL, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-  }, 30000, async res => ({ status: res.status, text: await res.text() }));
+  }, { timeoutMs: 25000, retries: 2, label: "读取大饼玩家档案" }, async res => ({ status: res.status, text: await res.text() }));
 }
 
 async function apiRecordList(token, params) {
   const query = new URLSearchParams(params).toString();
-  return fetchWithTimeout(`${RECORD_URL}?${query}`, {
+  return fetchWithRetry(`${RECORD_URL}?${query}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-  }, 30000, async res => ({ status: res.status, text: await res.text() }));
+  }, { timeoutMs: 25000, retries: 2, label: "读取大饼成绩列表" }, async res => ({ status: res.status, text: await res.text() }));
 }
 
 async function apiRecordDetail(token, musicId) {
-  return fetchWithTimeout(`${RECORD_URL}/${encodeURIComponent(musicId)}`, {
+  return fetchWithRetry(`${RECORD_URL}/${encodeURIComponent(musicId)}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-  }, 30000, async res => ({ status: res.status, text: await res.text() }));
+  }, { timeoutMs: 25000, retries: 2, label: "读取大饼单曲成绩" }, async res => ({ status: res.status, text: await res.text() }));
 }
 
 async function apiRefresh(refreshToken) {
@@ -467,9 +568,53 @@ async function apiRefresh(refreshToken) {
 
 // 用 access token 换 ID token（游戏 API 认证用的是 ID token）
 async function apiGetIdToken(accessToken) {
-  return fetchWithTimeout(ID_TOKEN_URL, {
+  return fetchWithRetry(ID_TOKEN_URL, {
     headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-  }, 30000, async res => ({ status: res.status, text: await res.text() }));
+  }, { timeoutMs: 20000, retries: 2, label: "换取大饼 ID token" }, async res => ({ status: res.status, text: await res.text() }));
+}
+
+// 用 OAuth 回调里的 code/state 直接向大饼 API 换取令牌，避免无头浏览器在弱网下下载十几个前端 SPA 分片。
+async function exchangeOtogameCallbackCode(code, state) {
+  const cbUrl = `${API_BASE}/aime/user/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+  const cbRes = await fetchWithRetry(cbUrl, {
+    headers: { Accept: "application/json", "User-Agent": UA },
+  }, { timeoutMs: 20000, retries: 2, label: "OAuth 回调换取令牌" }, async res => ({
+    status: res.status,
+    text: await res.text(),
+  }));
+  let cbData = null;
+  try { cbData = JSON.parse(cbRes.text); } catch {}
+  if (cbRes.status !== 200) {
+    throw new Error(`登录回调换取令牌失败 ${describeApiFailure(cbRes.status, cbRes.text)}`);
+  }
+  const data = cbData?.data || {};
+  const authType = data.authType || data.auth_type || "";
+  if (authType === "need_register") {
+    throw new Error("该 otogame 账号还没有绑定游戏卡片（需要先在 u.otogame.net 绑定 access code）");
+  }
+  const tok = data.token || {};
+  const accessToken = tok.accessToken || tok.access_token || "";
+  if (!accessToken) {
+    throw new Error("登录回调异常: " + JSON.stringify(cbData || cbRes.text).slice(0, 200));
+  }
+  const refreshToken = tok.refreshToken || tok.refresh_token || "";
+  let idToken = tok.idToken || tok.id_token || "";
+  if (!idToken) {
+    const idRes = await apiGetIdToken(accessToken);
+    if (idRes.status === 200) {
+      try {
+        const idData = JSON.parse(idRes.text)?.data || {};
+        idToken = idData.id_token || idData.idToken || "";
+      } catch {}
+    }
+  }
+  return {
+    TOKEN: accessToken,
+    REFRESH_TOKEN: refreshToken,
+    ID_TOKEN: idToken,
+    USER_INFO: data.user || "",
+    name: data.user?.name || "",
+  };
 }
 
 async function browserLogin() {
@@ -636,15 +781,38 @@ async function headlessLogin(email, password) {
 // bemanicn 的登录页由 Inertia/Jetstream 管理。直接伪造 HTTP POST 容易因
 // Cookie、CSRF、Inertia 响应或站点安全策略而把有效凭据误判为错误。
 // 这里在一个全新的临时浏览器配置中按真实页面流程填写并提交。
+async function describeBrowserPage(cdp) {
+  try {
+    const info = await cdp.evaluate(`(() => {
+      const origin = location.origin || "";
+      const pathname = location.pathname || "";
+      const title = (document.title || "").trim().slice(0, 40);
+      const bodyText = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 200);
+      let hint = "";
+      if (/567|安全策略拦截|Restricted Access|EdgeOne/i.test(bodyText)) hint = "疑似触发站点安全策略拦截(567)";
+      else if (/502|503|504|Bad Gateway|Gateway Time-out/i.test(title + " " + bodyText)) hint = "站点返回 5xx 网关错误";
+      else if (/429|Too Many Requests/i.test(title + " " + bodyText)) hint = "站点返回 429 频率限制";
+      return { url: origin + pathname, title, hint };
+    })()`);
+    const parts = [];
+    if (info?.url) parts.push(info.url);
+    if (info?.title) parts.push(`标题「${info.title}」`);
+    if (info?.hint) parts.push(info.hint);
+    return parts.length ? `（${parts.join("，")}）` : "";
+  } catch {
+    return "";
+  }
+}
+
 async function browserCredentialLogin(email, password, options = {}) {
   const allowVisibleFallback = options.allowVisibleFallback !== false;
   const attemptTimeoutMs = options.attemptTimeoutMs || 100000;
   let activeBrowser = null;
 
   const attempt = async (headless) => {
-    const redirectData = await fetchWithTimeout(`${API_BASE}/aime/user/redirect`, {
+    const redirectData = await fetchWithRetry(`${API_BASE}/aime/user/redirect`, {
       headers: { Accept: "application/json", "User-Agent": UA },
-    }, 30000, response => response.json());
+    }, { timeoutMs: 20000, retries: 2, label: "获取大饼授权链接" }, response => response.json());
     const authorizeUrl = redirectData?.data?.redirect;
     if (!authorizeUrl) {
       throw new Error("无法获取授权链接: " + JSON.stringify(redirectData).slice(0, 200));
@@ -654,62 +822,108 @@ async function browserCredentialLogin(email, password, options = {}) {
     activeBrowser = b;
     const cdp = new CDP(b.wsUrl);
     await cdp.connect();
+    let capturedCallbackUrl = "";
+    const onRequestPaused = (params) => {
+      const reqUrl = params?.request?.url || "";
+      if (!capturedCallbackUrl && /\/auth\/callback(?:\?|$)/i.test(reqUrl)) {
+        capturedCallbackUrl = reqUrl;
+      }
+      const body = Buffer.from(
+        "<!doctype html><meta charset=utf-8><title>OAuth Callback Captured</title>",
+        "utf8"
+      ).toString("base64");
+      cdp.send("Fetch.fulfillRequest", {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+        body,
+      }).catch(() => {});
+    };
+
+    const waitForStep = async (expression, timeoutMs, intervalMs, stepLabel, allowCallback = true) => {
+      const start = Date.now();
+      for (;;) {
+        if (allowCallback && capturedCallbackUrl) return "CALLBACK:" + capturedCallbackUrl;
+        try {
+          const v = await cdp.evaluate(expression);
+          if (v) return v;
+        } catch {}
+        if (allowCallback && capturedCallbackUrl) return "CALLBACK:" + capturedCallbackUrl;
+        if (Date.now() - start > timeoutMs) {
+          const pageInfo = await describeBrowserPage(cdp);
+          throw new Error(`等待超时（${stepLabel}）${pageInfo}`);
+        }
+        await sleep(intervalMs);
+      }
+    };
+
+    let browserResult = null;
     try {
+      cdp.on("Fetch.requestPaused", onRequestPaused);
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*://*.otogame.net/auth/callback*", requestStage: "Request" }],
+      });
+
       console.log(`  [浏览器登录] 使用${headless ? "后台" : "可见"}模式打开授权页…`);
       await cdp.navigate(authorizeUrl);
-      let currentUrl = await cdp.evaluate(`location.href`);
+      let currentUrl = capturedCallbackUrl || await cdp.evaluate(`location.href`);
       let current = new URL(currentUrl);
 
-      if (/\/login/.test(current.pathname)) {
+      if (!capturedCallbackUrl && /\/login/.test(current.pathname)) {
         // The login page is mounted by JavaScript after the document load event.
         // Wait for the complete form instead of assuming a fixed delay is enough.
-        await cdp.waitFor(`(() => {
+        const formReady = await waitForStep(`(() => {
           const emailInput = document.querySelector("#email, input[type=email]");
           const passwordInput = document.querySelector("#password, input[type=password]");
           const form = emailInput && emailInput.closest("form");
           const submit = form && form.querySelector("button[type=submit], input[type=submit]");
           return !!(emailInput && passwordInput && form && submit);
-        })()`, 30000, 250);
-        const submitted = await cdp.evaluate(`(() => {
-          const emailInput = document.querySelector("#email, input[type=email]");
-          const passwordInput = document.querySelector("#password, input[type=password]");
-          const form = emailInput && emailInput.closest("form");
-          const submit = form && form.querySelector("button[type=submit], input[type=submit]");
-          if (!emailInput || !passwordInput || !form || !submit) return "登录表单元素缺失";
-          const setValue = (input, value) => {
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-            setter.call(input, value);
-            input.dispatchEvent(new Event("input", { bubbles: true }));
-            input.dispatchEvent(new Event("change", { bubbles: true }));
-          };
-          setValue(emailInput, ${JSON.stringify(email)});
-          setValue(passwordInput, ${JSON.stringify(password)});
-          if (form.requestSubmit) form.requestSubmit(submit); else submit.click();
-          return "ok";
-        })()`);
-        if (submitted !== "ok") throw new Error("无法提交登录页: " + submitted);
+        })()`, 30000, 250, "加载 bemanicn 登录表单");
+        if (typeof formReady === "string" && formReady.startsWith("CALLBACK:")) {
+          currentUrl = formReady.slice(9);
+          current = new URL(currentUrl);
+        } else {
+          const submitted = await cdp.evaluate(`(() => {
+            const emailInput = document.querySelector("#email, input[type=email]");
+            const passwordInput = document.querySelector("#password, input[type=password]");
+            const form = emailInput && emailInput.closest("form");
+            const submit = form && form.querySelector("button[type=submit], input[type=submit]");
+            if (!emailInput || !passwordInput || !form || !submit) return "登录表单元素缺失";
+            const setValue = (input, value) => {
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+              setter.call(input, value);
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              input.dispatchEvent(new Event("change", { bubbles: true }));
+            };
+            setValue(emailInput, ${JSON.stringify(email)});
+            setValue(passwordInput, ${JSON.stringify(password)});
+            if (form.requestSubmit) form.requestSubmit(submit); else submit.click();
+            return "ok";
+          })()`);
+          if (submitted !== "ok") throw new Error("无法提交登录页: " + submitted);
 
-        const loginOutcome = await cdp.waitFor(`(() => {
-          if (location.pathname === "/two-factor-challenge") return "2FA:" + location.href;
-          if (location.pathname !== "/login") return "NAV:" + location.href;
-          const errors = [...document.querySelectorAll(".text-red-600, .text-red-500, [role=alert]")]
-            .map(node => (node.textContent || "").trim()).filter(Boolean).join(" ");
-          if (errors) return "ERROR:" + errors;
-          return null;
-        })()`, 30000, 500);
+          const loginOutcome = await waitForStep(`(() => {
+            if (location.pathname === "/two-factor-challenge") return "2FA:" + location.href;
+            if (location.pathname !== "/login") return "NAV:" + location.href;
+            const errors = [...document.querySelectorAll(".text-red-600, .text-red-500, [role=alert]")]
+              .map(node => (node.textContent || "").trim()).filter(Boolean).join(" ");
+            if (errors) return "ERROR:" + errors;
+            return null;
+          })()`, 30000, 500, "提交登录等待跳转");
 
-        if (loginOutcome.startsWith("ERROR:")) {
-          throw new CredentialError(loginOutcome.slice(6).replace(/\s+/g, " ").trim());
+          if (loginOutcome.startsWith("ERROR:")) {
+            throw new CredentialError(loginOutcome.slice(6).replace(/\s+/g, " ").trim());
+          }
+          if (loginOutcome.startsWith("2FA:")) {
+            throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
+          }
+          currentUrl = loginOutcome.startsWith("CALLBACK:") ? loginOutcome.slice(9) : loginOutcome.slice(4);
+          current = new URL(currentUrl);
         }
-        if (loginOutcome.startsWith("2FA:")) {
-          throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
-        }
-        currentUrl = loginOutcome.slice(4);
-        current = new URL(currentUrl);
       }
 
       // 首次授权可能出现 Passport 确认页，提交“同意/授权”表单。
-      for (let i = 0; i < 3 && current.hostname === "bemanicn.com"; i++) {
+      for (let i = 0; i < 3 && !capturedCallbackUrl && current.hostname === "bemanicn.com"; i++) {
         if (current.pathname === "/two-factor-challenge") {
           throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
         }
@@ -731,46 +945,70 @@ async function browserCredentialLogin(email, password, options = {}) {
         if (approval !== "submitted") {
           throw new Error("授权流程异常，页面上没有找到授权表单（" + current.pathname + "）");
         }
-        currentUrl = await cdp.waitFor(`location.href !== ${JSON.stringify(before)} && location.href`, 30000, 500);
+        const nextUrl = await waitForStep(
+          `location.href !== ${JSON.stringify(before)} && location.href`,
+          30000,
+          500,
+          "提交 OAuth 授权等待跳转"
+        );
+        currentUrl = typeof nextUrl === "string" && nextUrl.startsWith("CALLBACK:") ? nextUrl.slice(9) : nextUrl;
         current = new URL(currentUrl);
       }
 
-      if (!current.hostname.endsWith("otogame.net")) {
-        throw new Error("授权后未返回 u.otogame.net（当前地址: " + current.href.slice(0, 160) + "）");
+      const finalUrlStr = capturedCallbackUrl || current.href;
+      const finalUrl = new URL(finalUrlStr);
+      if (!finalUrl.hostname.endsWith("otogame.net")) {
+        throw new Error("授权后未返回 u.otogame.net（当前地址: " + (finalUrl.origin + finalUrl.pathname).slice(0, 160) + "）");
       }
 
-      // u.otogame 回调页会用 code/state 换 token 并写入 localStorage。
-      const tokenData = await cdp.waitFor(`(() => {
-        const unwrap = (value) => {
-          try {
-            const parsed = JSON.parse(value);
-            return parsed && typeof parsed === "object" && "value" in parsed ? parsed.value : value;
-          } catch { return value; }
-        };
-        const token = unwrap(localStorage.getItem("TOKEN"));
-        if (!token) return null;
-        return {
-          TOKEN: token,
-          REFRESH_TOKEN: unwrap(localStorage.getItem("REFRESH_TOKEN")) || "",
-          ID_TOKEN: unwrap(localStorage.getItem("ID_TOKEN")) || "",
-          USER_INFO: unwrap(localStorage.getItem("USER_INFO")) || "",
-        };
-      })()`, 45000, 1000);
+      const code = finalUrl.searchParams.get("code");
+      const state = finalUrl.searchParams.get("state");
+      if (code && state) {
+        browserResult = { mode: "callback", code, state };
+      } else {
+        // 兜底：若已跳过回调参数直接进入站内，仍从 localStorage 读取令牌。
+        const tokenData = await waitForStep(`(() => {
+          const unwrap = (value) => {
+            try {
+              const parsed = JSON.parse(value);
+              return parsed && typeof parsed === "object" && "value" in parsed ? parsed.value : value;
+            } catch { return value; }
+          };
+          const token = unwrap(localStorage.getItem("TOKEN"));
+          if (!token) return null;
+          return {
+            TOKEN: token,
+            REFRESH_TOKEN: unwrap(localStorage.getItem("REFRESH_TOKEN")) || "",
+            ID_TOKEN: unwrap(localStorage.getItem("ID_TOKEN")) || "",
+            USER_INFO: unwrap(localStorage.getItem("USER_INFO")) || "",
+          };
+        })()`, 45000, 1000, "等待 u.otogame 写入登录令牌", false);
 
-      let name = "";
-      try {
-        const userInfo = typeof tokenData.USER_INFO === "string" ? JSON.parse(tokenData.USER_INFO) : tokenData.USER_INFO;
-        name = userInfo?.name || "";
-      } catch {}
-      console.log("  [浏览器登录] 凭据验证与 OAuth 授权成功");
-      return { ...tokenData, name };
+        let name = "";
+        try {
+          const userInfo = typeof tokenData.USER_INFO === "string" ? JSON.parse(tokenData.USER_INFO) : tokenData.USER_INFO;
+          name = userInfo?.name || "";
+        } catch {}
+        browserResult = { mode: "storage", tokenData: { ...tokenData, name } };
+      }
     } finally {
+      cdp.off("Fetch.requestPaused", onRequestPaused);
+      cdp.close();
       killBrowser(b.proc);
       if (activeBrowser === b) activeBrowser = null;
       // 该配置目录只为本次登录创建，其中可能含短暂的登录会话。
       await sleep(1000);
       try { fs.rmSync(b.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
     }
+
+    if (browserResult?.mode === "callback") {
+      console.log("  [浏览器登录] 已拦截 OAuth 回调，直接向大饼 API 换取令牌…");
+      const exchanged = await exchangeOtogameCallbackCode(browserResult.code, browserResult.state);
+      console.log("  [浏览器登录] 凭据验证与 OAuth 授权成功");
+      return exchanged;
+    }
+    console.log("  [浏览器登录] 凭据验证与 OAuth 授权成功");
+    return browserResult.tokenData;
   };
 
   const timedAttempt = async (headless) => {
@@ -797,7 +1035,7 @@ async function browserCredentialLogin(email, password, options = {}) {
   try {
     return await timedAttempt(true);
   } catch (e) {
-    if (e instanceof CredentialError || /二次验证/.test(e.message || "")) throw e;
+    if (e instanceof CredentialError || /二次验证|还没有绑定游戏卡片/.test(e.message || "")) throw e;
     if (!allowVisibleFallback) {
       throw new Error("后台自动登录失败（本页不会打开浏览器）: " + (e.message || e));
     }
@@ -1645,7 +1883,7 @@ function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rin
   const mergedProfile = mergeChartProfiles(otogameProfile, rinnetProfile, primarySource);
   return {
     generatedAt: new Date().toISOString(),
-    generatorName: "MiaBot · 双服合并",
+    generatorName: "MiaBot · 双服",
     profile: withAvatarFallback(mergedProfile),
     summary: { rating, bestRating, bestNewRating, pScoreRating },
     best,
@@ -3346,7 +3584,10 @@ async function loginWithJobCredentials(job, options = {}) {
   }
   if (!login.ID_TOKEN && login.TOKEN) {
     const idRes = await apiGetIdToken(login.TOKEN);
-    if (idRes.status === 200) login.ID_TOKEN = JSON.parse(idRes.text).data?.id_token || "";
+    if (idRes.status === 200) {
+      const idData = JSON.parse(idRes.text)?.data || {};
+      login.ID_TOKEN = idData.id_token || idData.idToken || "";
+    }
   }
   if (!login.ID_TOKEN) throw new Error("登录成功，但未获取到游戏 ID token");
   console.log("  ✓ 本次账号密码验证成功");
