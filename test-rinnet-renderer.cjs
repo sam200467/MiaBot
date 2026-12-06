@@ -6,7 +6,7 @@ const path = require("node:path");
 const os = require("node:os");
 const Module = require("node:module");
 const { pathToFileURL } = require("node:url");
-const { createClient, ratingData, normalizeScores, normalizeProfile } = require("./rinnet-client.cjs");
+const { createClient, buildRatingSnapshot, ratingData, normalizeScores, normalizeProfile } = require("./rinnet-client.cjs");
 
 // 渲染核心按 ONGEKI_APP_DIR 定位曲绘缓存目录。测试必须把它指到临时目录，
 // 否则用例会把 .miss 标记写进仓库里那份真缓存。
@@ -42,16 +42,17 @@ test("rinnet 快照贯穿分表、单曲、牌子、等级任务，不回退到�
   const saveDir = fs.mkdtempSync(path.join(os.tmpdir(), "mia-render-data-"));
   try {
     const row = { musicId: 870, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullBell: true, platinumScoreMax: 3220, platinumScoreStar: 4 };
+    const act2Row = { musicId: 1192, level: 2, techScoreMax: 1008500, isAllBreak: false, isFullCombo: true, isFullBell: true, platinumScoreMax: 2800, platinumScoreStar: 2 };
     const profile = normalizeProfile({ userName: "RinNET测试玩家", level: 12 });
     const remoteMusic = [{id:870,name:"VIIIbit Explorer",artistName:"Lime",level3:"14,80"}];
-    const playerData = { source: "rinnet", profile, rating: ratingData({ old50: [row], new10: [row], pScore: [row] },remoteMusic), song: { found: true, songNo: 870, scores: normalizeScores([row]) } };
+    const playerData = { source: "rinnet", profile, rating: ratingData({ old50: [row], new10: [act2Row], pScore: [row] },remoteMusic), song: { found: true, songNo: 870, scores: normalizeScores([row]) } };
     await app.runJobData({ saveDir, playerData });
     assert.equal(app.captured.chart.generatorName, "MiaBot · rinnet");
     assert.match(app.captured.chart.profile.avatarUrl, /^data:image\/svg\+xml;base64,/);
     assert.equal(app.captured.chart.profile.dataSource, "rinnet");
     assert.equal(app.captured.chart.best[0].score, row.techScoreMax);
     assert.equal(app.captured.chart.best[0].constant, 14.6, "本地已收录谱面优先采用本地 14.6 定数");
-    assert.equal(app.captured.chart.new[0].constant, 14.6);
+    assert.equal(app.captured.chart.new[0].constant, 13.6, "Re:Fresh Act.2 新曲保留在 N10");
     assert.equal(app.captured.chart.platinum[0].constant, 14.6);
     assert.equal(app.captured.chart.platinum[0].platinumScoreMax, 3220);
     assert.equal(app.captured.chart.platinum[0].platinumScoreTheory, 3316);
@@ -227,19 +228,19 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
     });
   }
   const otoNew = [
-    // 大饼 N10: 1076 紫 rating=3084（即 15.420 / 5），应胜过 rinnet 14.800（14800），但输给 rinnet 17.350（17350）
+    // 大饼 N10: 1192 红（What's up? Pop!, Re:Fresh Act.2, 定数 13.6）rating=3190（即 15.950 / 5）
     {
-      music_id: 1076, difficulty_id: 3, score: 1004874, rating: 3084,
-      is_all_break: false, is_full_combo: false, is_full_bell: true,
+      music_id: 1192, difficulty_id: 2, score: 1007500, rating: 3190,
+      is_all_break: true, is_full_combo: true, is_full_bell: false,
       platinum_score_star: 0, platinum_score_max: 2416, platinum_score_theory: 0,
-      music: { music_id: otoHash(1076), name: "耐冬花麗", artist: "蓝原椿", level_info: { difficulty: 3, level: 19 } },
+      music: { music_id: otoHash(1192), name: "What's up? Pop!", artist: "Capchii", level_info: { difficulty: 2, level: 19 } },
     },
-    // 同曲 1151 红：大饼 2944（14.720）应输给 rinnet 的更高分
+    // 同曲 1196 紫（poppin’ hoppin’ flappin’☆☆☆, Re:Fresh Act.2, 定数 13.5）：大饼 1005000 FB，应与 rinnet 1007500 AB 跨服拼成 1007500 ABFB！
     {
-      music_id: 1151, difficulty_id: 2, score: 1006311, rating: 2944,
+      music_id: 1196, difficulty_id: 3, score: 1005000, rating: 3066,
       is_all_break: false, is_full_combo: false, is_full_bell: true,
       platinum_score_star: 0, platinum_score_max: 2221, platinum_score_theory: 0,
-      music: { music_id: otoHash(1151), name: "Straight into the lights", artist: "Cosmograph", level_info: { difficulty: 2, level: 18 } },
+      music: { music_id: otoHash(1196), name: "poppin’ hoppin’ flappin’☆☆☆", artist: "t+pazolite", level_info: { difficulty: 3, level: 19 } },
     },
   ];
   for (let i = 0; i < 8; i++) {
@@ -287,9 +288,8 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
     { id: 110, name: "エンドマークに希望と涙を添えて", artistName: "cosMo＠暴走P", level3: "14,20", noteTotal: [100, 200, 300, 1600, 0] },
     { id: 638, name: "足立オウフwwww", artistName: "笑う角を曲がる", level3: "13,80", noteTotal: [274, 554, 840, 1289, 0] },
     { id: 99999, name: "双服新歌测试", artistName: "Tester", level3: "14,20", noteTotal: [100, 200, 300, 1500, 0] },
-    { id: 1151, name: "Straight into the lights", artistName: "Cosmograph", level2: "13,20", noteTotal: [100, 200, 1200, 1500, 0] },
-    { id: 1178, name: "キスキツネ", artistName: "HIMEHINA", level3: "14,80", noteTotal: [100, 200, 300, 1400, 0] },
-    { id: 1124, name: "アンビバレンス", artistName: "すりぃ×相沢", level2: "12,50", noteTotal: [100, 200, 1000, 1200, 0] },
+    { id: 1193, name: "メモリア", artistName: "Aira", level2: "13,50", noteTotal: [100, 200, 1200, 1500, 0] },
+    { id: 1196, name: "poppin’ hoppin’ flappin’☆☆☆", artistName: "t+pazolite", level3: "13,50", noteTotal: [100, 200, 300, 1400, 0] },
     { id: 692, name: "Blows Up Everything", artistName: "USAO", level2: "12,50", noteTotal: [100, 200, 1301, 1500, 0] },
   ];
   const rinnetRating = ratingData({
@@ -304,12 +304,10 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
       { musicId: 99999, level: 3, techScoreMax: 1007500, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2100, platinumScoreStar: 0 },
     ],
     new10: [
-      // 1178 紫（本地定数 13.8）：13.8 + 1.9 + 0.3 + 0.3 + 0.05 = 16.350（最高）
-      { musicId: 1178, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2000, platinumScoreStar: 0 },
-      // 1151 红（本地定数 12.7）：12.7 + 1.75 + 0.3 = 14.750 > 大饼 1151（本地 12.7 重算 14.570）→ 胜出
-      { musicId: 1151, level: 2, techScoreMax: 1007500, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2300, platinumScoreStar: 0 },
-      // 1124 红（本地定数 11.0）：11.0 + 1.9 + 0.3 + 0.1 = 13.300
-      { musicId: 1124, level: 2, techScoreMax: 1009000, isAllBreak: false, isFullCombo: true, isFullBell: false, platinumScoreMax: 1900, platinumScoreStar: 0 },
+      // 1193 红（メモリア, Re:Fresh Act.2, 本地定数 13.5）：13.5 + 1.9 + 0.3 + 0.3 + 0.05 = 16.050（最高）
+      { musicId: 1193, level: 2, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2000, platinumScoreStar: 0 },
+      // 1196 紫（Re:Fresh Act.2, 本地定数 13.5）：1007500 AB，与大饼 1005000 FB 跨服拼成 1007500 ABFB = 13.5 + 1.75 + 0.3 + 0.3 + 0.05 = 15.900
+      { musicId: 1196, level: 3, techScoreMax: 1007500, isAllBreak: true, isFullCombo: true, isFullBell: false, platinumScoreMax: 2300, platinumScoreStar: 0 },
     ],
     pScore: [
       // 870 紫：本地 14.6，rinnet 4 星 852 < 大饼 5 星 1065 → 大饼胜出
@@ -361,15 +359,15 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
 
   assert.equal(mergedOtoPrimary.new.length, 10, "N10 上限 10 曲");
   assert.deepEqual(
-    mergedOtoPrimary.new.slice(0, 3).map((item) => [item.title, item.constant, item.rating]),
+    mergedOtoPrimary.new.slice(0, 3).map((item) => [item.title, item.constant, item.rating, item.isAllBreak, item.isFullBell]),
     [
-      ["キスキツネ", 13.8, 16350],
-      ["耐冬花麗", 13.6, 15420],
-      ["Straight into the lights", 12.7, 14750],
+      ["メモリア", 13.5, 16050, true, true],
+      ["What's up? Pop!", 13.6, 15950, true, false],
+      ["poppin’ hoppin’ flappin’☆☆☆", 13.5, 15900, true, true],
     ],
-    "N10 已收录谱面按本地定数重算并重排，未收录谱面沿用服务器定数"
+    "N10 已收录 Act.2 谱面支持跨服拼灯并按本地定数重算重排"
   );
-  assert.equal(mergedOtoPrimary.new.filter((item) => item.title === "Straight into the lights").length, 1, "N10 同谱面去重");
+  assert.equal(mergedOtoPrimary.new.filter((item) => item.title === "poppin’ hoppin’ flappin’☆☆☆").length, 1, "N10 同谱面去重");
 
   assert.equal(mergedOtoPrimary.platinum.length, 50, "P50 上限 50 曲");
   assert.equal(mergedOtoPrimary.platinum[0].title, "VIIIbit Explorer", "同曲 P50 独立取大饼 5 星");
@@ -421,4 +419,148 @@ test("双服合并分表：B50/N10/P50 去重取最好成绩、N10 量纲对齐�
   assert.deepEqual(summary.counts, { best: 50, new: 10, platinum: 50 });
   assert.equal(summary.top[0].title, "VIIIbit Explorer");
   assert.equal(app.captured.merged.generatorName, "MiaBot · 双服");
+});
+
+test("双服合并分表（方案 B）：全曲跨服拼灯（1005 FB + 10075 AB -> 10075 ABFB / AB+ FB）且 Act.1 归入 B50", async () => {
+  const app = compileApp();
+  const otoHash = (n) => String(n).padStart(32, "b");
+  const otoProfile = {
+    playerName: "跨服拼灯玩家",
+    level: 66,
+    playCount: 400,
+    lastPlayTime: "2026-12-05    15:52:37",
+    avatarUrl: "https://u.otogame.net/img/ongeki/icon_proto_1.png",
+  };
+  const rinProfile = normalizeProfile({
+    userName: "跨服拼灯玩家",
+    level: 50,
+    playCount: 221,
+    lastPlayDate: "2026-12-04 12:00:00",
+    cardId: 100003,
+  });
+
+  // 大饼 /rating 仅包含少量高分曲，不含 1068（オーバーライド）与 638（足立オウフwwww）
+  const otoRating = {
+    best_rating_list: [
+      // 870 紫（本地 14.6）：大饼打出 1007500 AB（无 FB），rinnet 全量导出里有 1005000 FB → 跨服拼成 1007500 ABFB（17.000）
+      {
+        music_id: 870, difficulty_id: 3, score: 1007500, rating: 16950,
+        is_all_break: true, is_full_combo: true, is_full_bell: false,
+        platinum_score_star: 3, platinum_score_max: 3000, platinum_score_theory: 3316,
+        music: { music_id: otoHash(870), name: "VIIIbit Explorer", artist: "Lime", level_info: { difficulty: 3, level: 21 } },
+      },
+    ],
+    best_new_rating_list: [
+      // 本地曲库外的大饼 Act.2 新歌（如 零號車輪 13.6 1008736 ABFB -> 16123 -> N10 3224）：保持在 N10
+      {
+        music_id: 98888, difficulty_id: 3, score: 1008736, rating: 3224,
+        is_all_break: true, is_full_combo: true, is_full_bell: true,
+        platinum_score_star: 0, platinum_score_max: 2400, platinum_score_theory: 0,
+        music: { music_id: otoHash(98888), name: "零號車輪", artist: "Act2Artist", level_info: { difficulty: 3, level: 19 } },
+      },
+    ],
+    p_score_rating_list: [],
+  };
+
+  // 大饼全曲记录（apiRecordList）：包含未进大饼 B50 的 1068（オーバーライド 1005000 FB）与 638（足立 1005000 FB）
+  const otogameRecords = [
+    {
+      music: { music_id: otoHash(1068), name: "オーバーライド", artist: "吉田夜世" },
+      level_info: { difficulty: 3 },
+      score: { tech_score_max: 1005000, is_all_break: false, is_full_combo: false, is_full_bell: true, platinum_score_star: 1, platinum_score_max: 2700 },
+    },
+    {
+      music: { music_id: otoHash(638), name: "足立オウフwwww", artist: "笑う角を曲がる" },
+      level_info: { difficulty: 3 },
+      score: { tech_score_max: 1005000, is_all_break: false, is_full_combo: false, is_full_bell: true, platinum_score_star: 0, platinum_score_max: 2100 },
+    },
+  ];
+
+  // rinnet：new10 里误放了 Act.1 的 1068（オーバーライド 1007500 AB，无 FB）；
+  // export 里还有 638（1010000 AB+ 无 FB）与 870（1005000 FB，未进 rinnet B50）
+  const rinSnap = buildRatingSnapshot(
+    {
+      old50: [],
+      new10: [
+        { musicId: 1068, level: 3, techScoreMax: 1007500, isAllBreak: true, isFullCombo: true, isFullBell: false, platinumScoreMax: 2875, platinumScoreStar: 2 },
+      ],
+      pScore: [],
+    },
+    [],
+    {
+      userMusicDetailList: [
+        { musicId: 1068, level: 3, techScoreMax: 1007500, isAllBreak: true, isFullCombo: true, isFullBell: false, platinumScoreMax: 2875, platinumScoreStar: 2 },
+        { musicId: 638, level: 3, techScoreMax: 1010000, isAllBreak: true, isFullCombo: true, isFullBell: false, platinumScoreMax: 2560, platinumScoreStar: 5 },
+        { musicId: 870, level: 3, techScoreMax: 1005000, isAllBreak: false, isFullCombo: false, isFullBell: true, platinumScoreMax: 2800, platinumScoreStar: 2 },
+      ],
+    }
+  );
+
+  assert.equal(rinSnap.rating.best_new_rating_list.length, 0, "单服 rinnet 快照也不再把 Act.1 算入 N10");
+  assert.ok(rinSnap.rating.best_rating_list.some((x) => x.song_id === 1068), "单服 rinnet 快照把 オーバーライド 放入 B50");
+
+  const merged = app.buildMergedThemeData(
+    JSON.stringify({ data: otoRating }),
+    otoProfile,
+    rinSnap.rating,
+    rinProfile,
+    "otogame",
+    { otogameRecords, rinnetRecords: rinSnap.allCharts }
+  );
+
+  // 1. PC 累加
+  assert.equal(merged.profile.playCount, 621);
+
+  // 2. Act.1（オーバーライド）从 N10 移入 B50，N10 仅剩大饼的 Act.2 新歌 零號車輪
+  assert.deepEqual(merged.new.map((x) => x.title), ["零號車輪"]);
+  assert.equal(merged.new.some((x) => x.title === "オーバーライド"), false);
+
+  // 3. 870 紫：大饼 1007500 AB + rinnet 导出 1005000 FB -> 1007500 ABFB（14.6 + 1.75 + 0.3 + 0.3 + 0.05 = 17.000）
+  const s870 = merged.best.find((x) => x.title === "VIIIbit Explorer");
+  assert.equal(s870.score, 1007500);
+  assert.equal(s870.isAllBreak, true);
+  assert.equal(s870.isFullCombo, true);
+  assert.equal(s870.isFullBell, true);
+  assert.equal(s870.rating, 17000);
+
+  // 4. 638 紫（足立オウフwwww, 本地 13.9）：rinnet 1010000 AB+ + 大饼全曲 1005000 FB -> 1010000 AB+ FB（13.9 + 2.0 + 0.3 + 0.35 + 0.05 = 16.600）
+  const s638 = merged.best.find((x) => x.title === "足立オウフwwww");
+  assert.equal(s638.score, 1010000);
+  assert.equal(s638.isAllBreak, true);
+  assert.equal(s638.isFullBell, true);
+  assert.equal(s638.rating, 16600);
+
+  // 5. 1068 紫（オーバーライド, 本地 13.7）：rinnet 1007500 AB + 大饼全曲 1005000 FB -> 1007500 ABFB（13.7 + 1.75 + 0.3 + 0.3 + 0.05 = 16.100），且归入 B50
+  const s1068 = merged.best.find((x) => x.title === "オーバーライド");
+  assert.equal(s1068.score, 1007500);
+  assert.equal(s1068.isAllBreak, true);
+  assert.equal(s1068.isFullCombo, true);
+  assert.equal(s1068.isFullBell, true);
+  assert.equal(s1068.rating, 16100);
+
+  // 6. P50 同步融合两服全曲白金高星（638 紫 5★ 13.9^2*5=966，870 紫 3★ 14.6^2*3=639，1068 紫 2★ 13.7^2*2=375）
+  assert.deepEqual(
+    merged.platinum.map((x) => [x.title, x.platinumScoreStar, x.platinumScoreMax, x.rating]),
+    [
+      ["足立オウフwwww", 5, 2560, 966],
+      ["VIIIbit Explorer", 3, 3000, 639],
+      ["オーバーライド", 2, 2875, 375],
+    ]
+  );
+
+  // 7. runJobData 管道透传 otogame.records 与 rinnet.allCharts
+  await app.runJobData({
+    streamOutput: true,
+    playerData: {
+      source: "merged",
+      primarySource: "otogame",
+      otogame: { rating: otoRating, profile: otoProfile, records: otogameRecords },
+      rinnet: { rating: rinSnap.rating, allCharts: rinSnap.allCharts, profile: rinProfile },
+    },
+  });
+  const piped1068 = app.captured.merged.best.find((x) => x.title === "オーバーライド");
+  assert.equal(piped1068.score, 1007500);
+  assert.equal(piped1068.isAllBreak, true);
+  assert.equal(piped1068.isFullBell, true);
+  assert.equal(piped1068.rating, 16100);
 });

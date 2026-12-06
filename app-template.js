@@ -75,9 +75,9 @@ const BROWSER_CANDIDATES = [
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ];
-// 4.2.11：修复弱网/高丢包环境下 u.otogame.net 回调页加载超时问题（CDP 拦截 OAuth 回调后直接用 API 换令牌），
-// 为大饼只读接口增加自动重试与底层网络错误原因透出，修复 Node 22 下 ProxyAgent 生效问题，并补全等待超时阶段诊断。
-const VERSION = "4.2.11-otogame-callback-retry";
+// 4.2.12：双服合并分表升级为全曲跨服拼灯（同谱面合并最高分与 FC/AB/FB 灯牌并重算 Rating），
+// 单服 rinnet 与双服合并分表统一改用全量导出并按 Re:Fresh Act.2 规则划定新旧曲（Act.1 归入 B50）。
+const VERSION = "4.2.12-merged-cross-lamp";
 
 // 开发模式（node ongenki-exe.js 直跑）时用 cwd，exe 模式用 exe 所在目录；
 // GUI 会把核心解压到临时目录运行，用 ONGEKI_APP_DIR 指回 GUI 所在目录（配置文件放那里）
@@ -1699,11 +1699,25 @@ function positiveInt(...values) {
   return null;
 }
 
+const MERGED_NEW_VERSION_ID = "Re:Fresh Act.2";
+
 function mergedChartKey(rawItem, mappedItem) {
   const difficultyId = Number(mappedItem.difficulty_id);
   const songId = positiveInt(rawItem?.song_id, rawItem?.music_id, rawItem?.musicId, rawItem?.songId, mappedItem.songId);
   if (songId !== null) return `id:${songId}:${difficultyId}`;
   return `title:${themeNormalizeTitle(mappedItem.title)}|${themeNormalizeTitle(mappedItem.artist)}:${difficultyId}`;
+}
+
+function mergedTitleKey(title, artist, difficultyId) {
+  return `title:${themeNormalizeTitle(title)}|${themeNormalizeTitle(artist)}:${Number(difficultyId)}`;
+}
+
+function isMergedNewChart(catalogIndex, songId, fallbackIsNew) {
+  const internalSong = songId !== null && songId !== undefined
+    ? catalogIndex.internalById.get(Number(songId))
+    : null;
+  if (internalSong) return String(internalSong.versionID || "") === MERGED_NEW_VERSION_ID;
+  return Boolean(fallbackIsNew);
 }
 
 function mergedComboRank(item) {
@@ -1730,37 +1744,156 @@ function compareMergedPlatinum(a, b, primarySource) {
     (Number(b._source === primarySource) - Number(a._source === primarySource));
 }
 
-function borrowBetterJacket(winner, loser) {
-  if (!winner || !loser) return winner;
-  const winnerIsPlaceholder = typeof winner.jacketUrl === "string" && winner.jacketUrl.startsWith("data:image/svg+xml");
-  const loserHasRemote = typeof loser.jacketUrl === "string" && /^https?:\/\//i.test(loser.jacketUrl);
-  if (winnerIsPlaceholder && loserHasRemote) {
-    return {
-      ...winner,
-      jacketUrl: loser.jacketUrl,
-      jacketCacheKey: winner.jacketCacheKey || loser.jacketCacheKey || null,
-      songId: winner.songId ?? loser.songId ?? null,
-    };
-  }
-  return winner;
+function isPlaceholderJacket(url) {
+  return typeof url !== "string" || !url || url.startsWith("data:image/svg+xml");
 }
 
-function mergeRatingList(otoItems, rinnetItems, limit, compare) {
-  const bestByChart = new Map();
-  for (const item of [...otoItems, ...rinnetItems]) {
-    const existing = bestByChart.get(item._mergeKey);
-    if (!existing) {
-      bestByChart.set(item._mergeKey, item);
-    } else if (compare(item, existing) < 0) {
-      bestByChart.set(item._mergeKey, borrowBetterJacket(item, existing));
-    } else {
-      bestByChart.set(item._mergeKey, borrowBetterJacket(existing, item));
-    }
+function pickMergedJacket(existing, incoming, preferredSource) {
+  const existingPlaceholder = isPlaceholderJacket(existing.jacketUrl);
+  const incomingPlaceholder = isPlaceholderJacket(incoming.jacketUrl);
+  if (existingPlaceholder && !incomingPlaceholder) {
+    return {
+      jacketUrl: incoming.jacketUrl,
+      jacketFallbackUrl: incoming.jacketFallbackUrl || existing.jacketFallbackUrl,
+      jacketCacheKey: incoming.jacketCacheKey || existing.jacketCacheKey || null,
+    };
   }
-  return [...bestByChart.values()]
-    .sort(compare)
-    .slice(0, limit)
-    .map(({ _mergeKey, _source, _usedLocalConstant, ...clean }) => clean);
+  if (!existingPlaceholder && incomingPlaceholder) {
+    return {
+      jacketUrl: existing.jacketUrl,
+      jacketFallbackUrl: existing.jacketFallbackUrl || incoming.jacketFallbackUrl,
+      jacketCacheKey: existing.jacketCacheKey || incoming.jacketCacheKey || null,
+    };
+  }
+  // 曲库外新歌优先用大饼 CDN 曲绘
+  if (!existing.songId && !incoming.songId) {
+    const preferIncoming = incoming._source === "otogame" && existing._source !== "otogame";
+    const chosen = preferIncoming ? incoming : existing;
+    return {
+      jacketUrl: chosen.jacketUrl,
+      jacketFallbackUrl: chosen.jacketFallbackUrl || existing.jacketFallbackUrl || incoming.jacketFallbackUrl,
+      jacketCacheKey: chosen.jacketCacheKey || existing.jacketCacheKey || incoming.jacketCacheKey || null,
+    };
+  }
+  const chosen = incoming._source === preferredSource && existing._source !== preferredSource ? incoming : existing;
+  return {
+    jacketUrl: chosen.jacketUrl,
+    jacketFallbackUrl: chosen.jacketFallbackUrl || existing.jacketFallbackUrl || incoming.jacketFallbackUrl,
+    jacketCacheKey: chosen.jacketCacheKey || existing.jacketCacheKey || incoming.jacketCacheKey || null,
+  };
+}
+
+function pickBetterPlatinumFields(a, b, primarySource) {
+  const aValid = (a.platinumScoreStar || 0) > 0 && (a.platinumScoreMax || 0) > 0;
+  const bValid = (b.platinumScoreStar || 0) > 0 && (b.platinumScoreMax || 0) > 0;
+  let winner = a;
+  if (bValid && !aValid) {
+    winner = b;
+  } else if (aValid === bValid) {
+    const cmp =
+      ((b.platinumScoreStar || 0) - (a.platinumScoreStar || 0)) ||
+      ((b.platinumScoreMax || 0) - (a.platinumScoreMax || 0)) ||
+      (Number(b._fromPlatinumList) - Number(a._fromPlatinumList)) ||
+      (Number(b._source === primarySource) - Number(a._source === primarySource));
+    if (cmp > 0) winner = b;
+  }
+  return {
+    platinumScoreStar: Number(winner.platinumScoreStar || 0),
+    platinumScoreMax: Number(winner.platinumScoreMax || 0),
+    platinumScoreTheory: Math.max(Number(a.platinumScoreTheory || 0), Number(b.platinumScoreTheory || 0)),
+    _serverPlatinumRating: winner._serverPlatinumRating ?? null,
+    _platinumSource: winner._platinumSource || winner._source,
+  };
+}
+
+function fuseMergedChartEntry(existing, incoming, primarySource, catalogIndex) {
+  const score = Math.max(Number(existing.score || 0), Number(incoming.score || 0));
+  const isAllBreak = Boolean(existing.isAllBreak || incoming.isAllBreak);
+  const isFullCombo = Boolean(existing.isFullCombo || incoming.isFullCombo || isAllBreak);
+  const isFullBell = Boolean(existing.isFullBell || incoming.isFullBell);
+  const songId = existing.songId ?? incoming.songId ?? null;
+  const usedLocalConstant = Boolean(existing._usedLocalConstant || incoming._usedLocalConstant);
+  let constant = existing.constant;
+  if (usedLocalConstant) {
+    constant = existing._usedLocalConstant ? existing.constant : incoming.constant;
+  } else if (incoming._source === "otogame" && existing._source !== "otogame") {
+    constant = incoming.constant;
+  }
+  const hasInternalSong = songId !== null && catalogIndex.internalById.has(Number(songId));
+  let isNew;
+  if (hasInternalSong) {
+    isNew = isMergedNewChart(catalogIndex, songId, false);
+  } else if (existing._fromOtoNormal && !incoming._fromOtoNormal) {
+    isNew = existing._isNew;
+  } else if (incoming._fromOtoNormal && !existing._fromOtoNormal) {
+    isNew = incoming._isNew;
+  } else {
+    isNew = Boolean(existing._isNew || incoming._isNew);
+  }
+
+  const platinum = pickBetterPlatinumFields(existing, incoming, primarySource);
+  const jacket = pickMergedJacket(existing, incoming, primarySource);
+
+  // 如果分数、灯牌或定数与单服原记录完全一致（未因跨服拼灯发生变化），则可保留曲库外单服原 Rating 避免 ±1 舍入偏移。
+  const sameStateAs = (base) =>
+    base &&
+    base._serverNormalRating != null &&
+    !usedLocalConstant &&
+    base.constant === constant &&
+    base.score === score &&
+    Boolean(base.isAllBreak) === isAllBreak &&
+    Boolean(base.isFullCombo) === isFullCombo &&
+    Boolean(base.isFullBell) === isFullBell &&
+    Boolean(base._isNew) === isNew;
+
+  const preservedNormalRating = sameStateAs(existing)
+    ? existing._serverNormalRating
+    : sameStateAs(incoming)
+      ? incoming._serverNormalRating
+      : null;
+
+  const preferredSource = existing._source === primarySource || incoming._source === primarySource
+    ? primarySource
+    : existing._source;
+
+  return {
+    title: existing.title || incoming.title,
+    artist: existing.artist || incoming.artist,
+    difficulty_id: existing.difficulty_id,
+    constant,
+    score,
+    rating: 0,
+    isAllBreak,
+    isFullCombo,
+    isFullBell,
+    platinumScoreStar: platinum.platinumScoreStar,
+    platinumScoreMax: platinum.platinumScoreMax,
+    platinumScoreTheory: platinum.platinumScoreTheory,
+    jacketUrl: jacket.jacketUrl,
+    jacketFallbackUrl: jacket.jacketFallbackUrl,
+    jacketCacheKey: jacket.jacketCacheKey,
+    songId,
+    _mergeKey: existing._mergeKey,
+    _titleKey: existing._titleKey || incoming._titleKey,
+    _coverId: existing._coverId || incoming._coverId || "",
+    _source: preferredSource,
+    _usedLocalConstant: usedLocalConstant,
+    _isNew: isNew,
+    _fromOtoNormal: Boolean(existing._fromOtoNormal || incoming._fromOtoNormal),
+    _fromPlatinumList: Boolean(existing._fromPlatinumList || incoming._fromPlatinumList),
+    _eligibleNormal: Boolean(existing._eligibleNormal || incoming._eligibleNormal),
+    _serverNormalRating: preservedNormalRating,
+    _serverPlatinumRating: platinum._serverPlatinumRating,
+    _platinumSource: platinum._platinumSource,
+  };
+}
+
+function cleanMergedOutput(item) {
+  const clean = {};
+  for (const [key, value] of Object.entries(item)) {
+    if (!key.startsWith("_")) clean[key] = value;
+  }
+  return clean;
 }
 
 function parseLastPlayTimestamp(value) {
@@ -1833,7 +1966,7 @@ function recalculateMergedRating(mapped, kind) {
   return kind === "new" ? Math.floor(tech / 5) * 5 : tech;
 }
 
-function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rinnetProfile, primarySource = "otogame") {
+function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rinnetProfile, primarySource = "otogame", options = {}) {
   let otoPayload;
   try {
     otoPayload = typeof otogameJsonText === "string" ? JSON.parse(otogameJsonText) : otogameJsonText;
@@ -1845,34 +1978,248 @@ function buildMergedThemeData(otogameJsonText, otogameProfile, rinnetRating, rin
   const otoConstants = buildOtogameRemoteConstants(oto.best, oto.newest, oto.platinum);
   const rin = unwrapThemeRating(rinnetRating);
 
-  // 合并分表优先使用本地曲库定数并按服务器成绩/灯牌/白金星数重算单曲 Rating；
-  // 本地曲库未收录的新歌自动回退到各自服务器的定数与 Rating（大饼 N10 仍乘以 5 对齐量纲）。
-  const mapTagged = (items, source, kind, constants) => items.map((raw) => {
-    const mapped = mapThemeRatingItem(raw, catalogIndex, constants, { preferLocalConstant: true });
-    let rating = mapped.rating;
-    if (mapped._usedLocalConstant) {
-      rating = recalculateMergedRating(mapped, kind);
-    } else if (source === "otogame" && kind === "new") {
-      rating = Math.round(mapped.rating * 5);
+  const pool = new Map();
+  const keyByTitle = new Map();
+  const keyByCover = new Map();
+
+  function registerIndex(entry) {
+    if (entry._titleKey && !keyByTitle.has(entry._titleKey)) keyByTitle.set(entry._titleKey, entry._mergeKey);
+    if (entry._coverId) {
+      const ck = `${entry._coverId}:${entry.difficulty_id}`;
+      if (!keyByCover.has(ck)) keyByCover.set(ck, entry._mergeKey);
     }
-    const adjusted = { ...mapped, rating };
-    return { ...adjusted, _mergeKey: mergedChartKey(raw, adjusted), _source: source };
-  });
+  }
 
-  const otoBest = mapTagged(oto.best, "otogame", "best", otoConstants);
-  const otoNew = mapTagged(oto.newest, "otogame", "new", otoConstants);
-  const otoPlatinum = mapTagged(oto.platinum, "otogame", "platinum", otoConstants);
+  function upsertEntry(entry) {
+    let targetKey = entry._mergeKey;
+    if (!pool.has(targetKey) && entry._titleKey && keyByTitle.has(entry._titleKey)) {
+      targetKey = keyByTitle.get(entry._titleKey);
+    }
+    if (!pool.has(targetKey) && entry._coverId) {
+      const ck = `${entry._coverId}:${entry.difficulty_id}`;
+      if (keyByCover.has(ck)) targetKey = keyByCover.get(ck);
+    }
+    const normalized = { ...entry, _mergeKey: targetKey };
+    const existing = pool.get(targetKey);
+    const merged = existing
+      ? fuseMergedChartEntry(existing, normalized, primarySource, catalogIndex)
+      : normalized;
+    pool.set(targetKey, merged);
+    registerIndex(merged);
+  }
 
-  const rinBest = mapTagged(rin.best, "rinnet", "best", new Map());
-  const rinNew = mapTagged(rin.newest, "rinnet", "new", new Map());
-  const rinPlatinum = mapTagged(rin.platinum, "rinnet", "platinum", new Map());
+  // 合并分表优先使用本地曲库定数并按跨服拼灯后的最佳成绩重算单曲 Rating；
+  // 本地曲库已收录的曲目严格按 Re:Fresh Act.2 划分新旧曲（Act.1 一律归入 B50），
+  // 本地曲库未收录的新歌自动回退到各自服务器的定数与新旧曲分组（大饼 N10 仍乘以 5 对齐量纲）。
+  const ingestRatingList = (items, source, kind, constants) => {
+    for (const raw of items || []) {
+      const mapped = mapThemeRatingItem(raw, catalogIndex, constants, { preferLocalConstant: true });
+      const coverId = String(raw?.music?.music_id || raw?.resource_id || raw?.music_resource_id || "").trim();
+      const nonNumericCover = coverId && !/^\d+$/.test(coverId) ? coverId : "";
+      const isNew = isMergedNewChart(catalogIndex, mapped.songId, kind === "new" || raw?.is_new === true);
+      const isNormalList = kind === "best" || kind === "new";
+      const isPlatinumList = kind === "platinum";
+      const serverNormalRating = isNormalList && !mapped._usedLocalConstant
+        ? (source === "otogame" && kind === "new" ? Math.round(mapped.rating * 5) : mapped.rating)
+        : null;
+      const serverPlatinumRating = isPlatinumList && !mapped._usedLocalConstant ? mapped.rating : null;
+      const internalSong = mapped.songId !== null ? catalogIndex.internalById.get(Number(mapped.songId)) : null;
+      const pos = mapped.difficulty_id === 10 ? 4 : mapped.difficulty_id;
+      const noteTotal = Number(internalSong?.noteTotal?.[pos]);
+      const theory = mapped.platinumScoreTheory > 0
+        ? mapped.platinumScoreTheory
+        : (Number.isSafeInteger(noteTotal) && noteTotal > 0 ? noteTotal * 2 : 0);
+      upsertEntry({
+        ...mapped,
+        isFullCombo: Boolean(mapped.isFullCombo || mapped.isAllBreak),
+        platinumScoreTheory: theory,
+        _mergeKey: mergedChartKey(raw, mapped),
+        _titleKey: mergedTitleKey(mapped.title, mapped.artist, mapped.difficulty_id),
+        _coverId: nonNumericCover,
+        _source: source,
+        _isNew: isNew,
+        _fromOtoNormal: source === "otogame" && isNormalList,
+        _fromPlatinumList: isPlatinumList,
+        _eligibleNormal: isNormalList && mapped.score > 0,
+        _serverNormalRating: serverNormalRating,
+        _serverPlatinumRating: serverPlatinumRating,
+        _platinumSource: source,
+      });
+    }
+  };
+
+  ingestRatingList(oto.best, "otogame", "best", otoConstants);
+  ingestRatingList(oto.newest, "otogame", "new", otoConstants);
+  ingestRatingList(oto.platinum, "otogame", "platinum", otoConstants);
+
+  ingestRatingList(rin.best, "rinnet", "best", new Map());
+  ingestRatingList(rin.newest, "rinnet", "new", new Map());
+  ingestRatingList(rin.platinum, "rinnet", "platinum", new Map());
+
+  // 合并 rinnet 全量导出成绩（用于全曲跨服拼灯与 Act.1 全曲进入 B50 竞争）
+  const rinnetRecords = Array.isArray(options.rinnetRecords) ? options.rinnetRecords : [];
+  for (const raw of rinnetRecords) {
+    if (!(Number(raw?.score || 0) > 0)) continue;
+    let mapped;
+    try {
+      mapped = mapThemeRatingItem({ ...raw, dataSource: "rinnet" }, catalogIndex, new Map(), { preferLocalConstant: true });
+    } catch {
+      continue;
+    }
+    const mergeKey = mergedChartKey(raw, mapped);
+    const internalSong = mapped.songId !== null ? catalogIndex.internalById.get(Number(mapped.songId)) : null;
+    if (internalSong && String(internalSong.status || "").toLowerCase() === "unavailable" && !pool.has(mergeKey)) {
+      continue;
+    }
+    const pos = mapped.difficulty_id === 10 ? 4 : mapped.difficulty_id;
+    const noteTotal = Number(internalSong?.noteTotal?.[pos]);
+    const theory = mapped.platinumScoreTheory > 0
+      ? mapped.platinumScoreTheory
+      : (Number.isSafeInteger(noteTotal) && noteTotal > 0 ? noteTotal * 2 : 0);
+    upsertEntry({
+      ...mapped,
+      isFullCombo: Boolean(mapped.isFullCombo || mapped.isAllBreak),
+      platinumScoreTheory: theory,
+      _mergeKey: mergeKey,
+      _titleKey: mergedTitleKey(mapped.title, mapped.artist, mapped.difficulty_id),
+      _coverId: "",
+      _source: "rinnet",
+      _isNew: isMergedNewChart(catalogIndex, mapped.songId, raw?.is_new === true),
+      _fromOtoNormal: false,
+      _fromPlatinumList: false,
+      _eligibleNormal: true,
+      _serverNormalRating: null,
+      _serverPlatinumRating: null,
+      _platinumSource: "rinnet",
+    });
+  }
+
+  // 合并大饼全曲成绩（用于全曲跨服拼灯，补齐未进大饼单服 B50 但带 FC/AB/FB 的成绩）
+  const otogameRecords = Array.isArray(options.otogameRecords) ? options.otogameRecords : [];
+  for (const record of otogameRecords) {
+    const difficultyId = levelScoreRecordDifficulty(record);
+    if (difficultyId === null) continue;
+    const ach = completionAchievement(record);
+    if (!(ach.techScore > 0)) continue;
+    const title = completionRecordTitle(record);
+    const artist = completionRecordArtist(record);
+    const coverId = completionRecordCoverId(record);
+    const songNo = extractSongNo(record);
+    const internalSong = findThemeInternalSong(
+      catalogIndex,
+      Number.isInteger(songNo) ? { ...record, song_id: songNo } : record,
+      title,
+      artist,
+      difficultyId
+    );
+    if (internalSong) {
+      const localConstantRaw = getThemeInternalConstant(internalSong, difficultyId);
+      const localConstant = typeof localConstantRaw === "number" && localConstantRaw > 0 &&
+        localConstantRaw <= 15.9 && Number.isInteger(localConstantRaw * 10) ? localConstantRaw : null;
+      if (localConstant === null) continue;
+      const mergeKey = `id:${internalSong.id}:${difficultyId}`;
+      if (String(internalSong.status || "").toLowerCase() === "unavailable" && !pool.has(mergeKey)) {
+        continue;
+      }
+      const pos = difficultyId === 10 ? 4 : difficultyId;
+      const noteTotal = Number(internalSong.noteTotal?.[pos]);
+      const theory = ach.platinumScoreTheory > 0
+        ? ach.platinumScoreTheory
+        : (Number.isSafeInteger(noteTotal) && noteTotal > 0 ? noteTotal * 2 : 0);
+      const jacketUrl = coverId
+        ? `${OTG_CDN_URL}/SDDT/cover/${encodeURIComponent(coverId)}.webp-thumbnail`
+        : levelScoreJacket(catalogIndex, { song: internalSong, songId: internalSong.id, difficultyId }, new Map());
+      upsertEntry({
+        title: internalSong.name || title || "未命名曲目",
+        artist: internalSong.artistName || artist || "",
+        difficulty_id: difficultyId,
+        constant: localConstant,
+        score: ach.techScore,
+        rating: 0,
+        isAllBreak: ach.isAllBreak,
+        isFullCombo: Boolean(ach.isFullCombo || ach.isAllBreak),
+        isFullBell: ach.isFullBell,
+        platinumScoreStar: ach.platinumScoreStar,
+        platinumScoreMax: ach.platinumScoreMax,
+        platinumScoreTheory: theory,
+        jacketUrl,
+        jacketFallbackUrl: songJacketPlaceholder(internalSong.name || title, coverId || internalSong.id),
+        jacketCacheKey: null,
+        songId: internalSong.id,
+        _mergeKey: mergeKey,
+        _titleKey: mergedTitleKey(internalSong.name || title, internalSong.artistName || artist, difficultyId),
+        _coverId: coverId,
+        _source: "otogame",
+        _usedLocalConstant: true,
+        _isNew: String(internalSong.versionID || "") === MERGED_NEW_VERSION_ID,
+        _fromOtoNormal: false,
+        _fromPlatinumList: false,
+        _eligibleNormal: true,
+        _serverNormalRating: null,
+        _serverPlatinumRating: null,
+        _platinumSource: "otogame",
+      });
+      continue;
+    }
+
+    // 本地曲库未收录的新歌：如果已在 pool 中（通过 /rating 拿到可靠定数），仍然把全曲里的分数/灯牌拼上去。
+    const titleKey = mergedTitleKey(title, artist, difficultyId);
+    const matchedKey = keyByTitle.get(titleKey) || (coverId ? keyByCover.get(`${coverId}:${difficultyId}`) : null);
+    if (!matchedKey || !pool.has(matchedKey)) continue;
+    const target = pool.get(matchedKey);
+    upsertEntry({
+      ...target,
+      score: ach.techScore,
+      isAllBreak: ach.isAllBreak,
+      isFullCombo: Boolean(ach.isFullCombo || ach.isAllBreak),
+      isFullBell: ach.isFullBell,
+      platinumScoreStar: ach.platinumScoreStar,
+      platinumScoreMax: ach.platinumScoreMax,
+      platinumScoreTheory: ach.platinumScoreTheory || target.platinumScoreTheory,
+      jacketUrl: coverId ? `${OTG_CDN_URL}/SDDT/cover/${encodeURIComponent(coverId)}.webp-thumbnail` : target.jacketUrl,
+      jacketCacheKey: coverId && /^[a-f0-9]{32}$/i.test(coverId) ? `otogame-${coverId}` : target.jacketCacheKey,
+      _mergeKey: matchedKey,
+      _coverId: coverId || target._coverId,
+      _source: "otogame",
+      _fromOtoNormal: false,
+      _fromPlatinumList: false,
+      _eligibleNormal: true,
+      _serverNormalRating: null,
+      _serverPlatinumRating: null,
+      _platinumSource: "otogame",
+    });
+  }
 
   const normalCompare = (a, b) => compareMergedNormal(a, b, primarySource);
   const platinumCompare = (a, b) => compareMergedPlatinum(a, b, primarySource);
 
-  const best = mergeRatingList(otoBest, rinBest, 50, normalCompare);
-  const newest = mergeRatingList(otoNew, rinNew, 10, normalCompare);
-  const platinum = mergeRatingList(otoPlatinum, rinPlatinum, 50, platinumCompare);
+  const bestCandidates = [];
+  const newCandidates = [];
+  const platinumCandidates = [];
+
+  for (const entry of pool.values()) {
+    if (entry._eligibleNormal && entry.score > 0) {
+      const kind = entry._isNew ? "new" : "best";
+      const rating = entry._serverNormalRating != null
+        ? entry._serverNormalRating
+        : recalculateMergedRating(entry, kind);
+      const scored = { ...entry, rating };
+      if (entry._isNew) newCandidates.push(scored);
+      else bestCandidates.push(scored);
+    }
+    const hasPlatinum = entry._fromPlatinumList ||
+      (entry.platinumScoreStar > 0 && entry.platinumScoreMax > 0 && entry.platinumScoreTheory > 0);
+    if (hasPlatinum) {
+      const pRating = entry._serverPlatinumRating != null && !entry._usedLocalConstant
+        ? entry._serverPlatinumRating
+        : recalculateMergedRating(entry, "platinum");
+      platinumCandidates.push({ ...entry, rating: pRating, _source: entry._platinumSource || entry._source });
+    }
+  }
+
+  const best = bestCandidates.sort(normalCompare).slice(0, 50).map(cleanMergedOutput);
+  const newest = newCandidates.sort(normalCompare).slice(0, 10).map(cleanMergedOutput);
+  const platinum = platinumCandidates.sort(platinumCompare).slice(0, 50).map(cleanMergedOutput);
 
   const average50 = (rows) => Math.floor(rows.reduce((sum, item) => sum + item.rating, 0) / 50);
   const bestRating = average50(best);
@@ -2645,6 +2992,16 @@ function completionAchievement(record) {
       score.platinumInfo?.stars ?? score.platinum_info?.stars ??
       record?.platinumScoreStar ?? record?.platinum_score_star ?? 0
     ) || 0),
+    platinumScoreMax: Math.max(0, Number(
+      score.platinumScoreMax ?? score.platinum_score_max ??
+      score.platinumInfo?.score ?? score.platinum_info?.score ??
+      record?.platinumScoreMax ?? record?.platinum_score_max ?? 0
+    ) || 0),
+    platinumScoreTheory: Math.max(0, Number(
+      score.platinumScoreTheory ?? score.platinum_score_theory ??
+      score.platinumInfo?.max ?? score.platinum_info?.max ??
+      record?.platinumScoreTheory ?? record?.platinum_score_theory ?? 0
+    ) || 0),
   };
 }
 
@@ -3186,20 +3543,25 @@ async function fetchPagedLevelScoreRecords(token, params, label) {
   return rows;
 }
 
+async function fetchAllOtogameRecords(token) {
+  const difficulties = [3, 2, 10, 1, 0];
+  const groups = await Promise.all(difficulties.map(async (difficultyId) => {
+    const label = ["BASIC", "ADVANCED", "EXPERT", "MASTER"][difficultyId] || "LUNATIC";
+    const rows = await fetchPagedLevelScoreRecords(token, {
+      sort: "genre",
+      sort_type: "99",
+      diff: String(difficultyId),
+    }, label);
+    console.log(`  ✓ ${label}：读取 ${rows.length} 条全曲记录`);
+    return rows;
+  }));
+  return groups.flat();
+}
+
 async function fetchLevelScoreRecords(token, queryInput) {
   const query = queryInput?.mode ? queryInput : normalizeLevelScoreQuery(queryInput);
   if (query.mode === "abfb") {
-    const difficulties = [3, 2, 10, 1, 0];
-    const groups = await Promise.all(difficulties.map(async (difficultyId) => {
-      const rows = await fetchPagedLevelScoreRecords(token, {
-        sort: "genre",
-        sort_type: "99",
-        diff: String(difficultyId),
-      }, ["BASIC", "ADVANCED", "EXPERT", "MASTER"][difficultyId] || "LUNATIC");
-      console.log(`  ✓ ${["BASIC", "ADVANCED", "EXPERT", "MASTER"][difficultyId] || "LUNATIC"}：读取 ${rows.length} 条全曲记录`);
-      return rows;
-    }));
-    return groups.flat();
+    return fetchAllOtogameRecords(token);
   }
   const targetLevel = query.recordLevel;
   // 当前 LEVEL 0 全部为 LUNATIC，直接从下面的 LUNATIC 索引读取，避免向
@@ -4106,14 +4468,16 @@ async function runJobData(job) {
     if (!Array.isArray(rinnetData?.rating?.best_rating_list) || !rinnetData?.profile) {
       throw new Error("rinnet 分表快照不完整");
     }
-    console.log("[1/3] 读取大饼与 rinnet 玩家 RATING 数据…");
+    console.log("[1/3] 读取大饼与 rinnet 玩家 RATING 及全曲成绩数据…");
     let otoJsonText;
     let otoProfile;
+    let otoRecords = [];
     if (job.playerData.otogame?.rating && job.playerData.otogame?.profile) {
       otoJsonText = typeof job.playerData.otogame.rating === "string"
         ? job.playerData.otogame.rating
         : JSON.stringify({ data: job.playerData.otogame.rating });
       otoProfile = { ...job.playerData.otogame.profile };
+      otoRecords = Array.isArray(job.playerData.otogame.records) ? job.playerData.otogame.records : [];
     } else if (fake) {
       otoJsonText = fs.existsSync(RATING_JSON_PATH) ? fs.readFileSync(RATING_JSON_PATH, "utf8") : fakeRatingJson();
       otoProfile = {
@@ -4131,10 +4495,17 @@ async function runJobData(job) {
       console.log("  正在读取 u.otogame 玩家档案…");
       otoProfile = await getThemeProfile(got.idToken);
       console.log(`  ✓ 大饼玩家 ${otoProfile.playerName} / Lv.${otoProfile.level} / 总游玩 ${otoProfile.playCount} 次`);
+      console.log("  正在读取 u.otogame 全曲成绩（用于双服跨服拼灯）…");
+      otoRecords = await fetchAllOtogameRecords(got.idToken);
+      console.log(`  ✓ 大饼全曲成绩共 ${otoRecords.length} 条`);
     }
 
+    const rinnetRecords = Array.isArray(rinnetData.allCharts) ? rinnetData.allCharts : [];
     const primarySource = job.playerData.primarySource === "rinnet" ? "rinnet" : "otogame";
-    const mergedData = buildMergedThemeData(otoJsonText, otoProfile, rinnetData.rating, rinnetData.profile, primarySource);
+    const mergedData = buildMergedThemeData(otoJsonText, otoProfile, rinnetData.rating, rinnetData.profile, primarySource, {
+      otogameRecords: otoRecords,
+      rinnetRecords,
+    });
     const playerName = mergedData.profile.playerName;
     console.log(`PLAYER_NAME:${playerName}`);
     console.log(`  ✓ 合并完成 B${mergedData.best.length} 曲 / N${mergedData.new.length} 曲 / P${mergedData.platinum.length} 曲 / RATING ${(mergedData.summary.rating / 1000).toFixed(3)}`);

@@ -148,18 +148,30 @@ test("技术 Rating：分段、加成与大饼口径一致", () => {
   assert.equal(rinnet.technicalRating(10.0, { techScoreMax: 700000 }), Math.floor(4000 * 200000 / 300000));
 });
 
-test("ratingData：本地曲库已收录的谱面优先使用本地最新定数并重排，曲库外新歌回退服务器定数", () => {
-  // 870 紫本地定数 14.6（服务器给 14.8 时仍以本地 14.6 为准）
+test("ratingData：本地曲库已收录的谱面优先使用本地最新定数并重排，且严格按 Re:Fresh Act.2 区分新旧曲", () => {
+  // 870 紫本地定数 14.6（服务器给 14.8 时仍以本地 14.6 为准，版本为 bright MEMORY Act.2 → B50）
   const row = { musicId: 870, level: 3, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2000, platinumScoreStar: 4 };
-  const data = rinnet.ratingData(ok({ old50: [row], new10: [row], pScore: [row] }), ok([REMOTE_MUSIC]));
+  // 1192 红（What's up? Pop!）版本为 Re:Fresh Act.2，本地定数 13.6 → N10
+  const act2Row = { musicId: 1192, level: 2, techScoreMax: 1009000, isAllBreak: true, isFullCombo: true, isFullBell: true, platinumScoreMax: 2600, platinumScoreStar: 3 };
+  // 1068 紫（オーバーライド）版本为 Re:Fresh Act.1，即使服务器错放进 new10，也必须归入 B50 而不进 N10
+  const act1Row = { musicId: 1068, level: 3, techScoreMax: 1008197, isAllBreak: false, isFullCombo: false, isFullBell: false, platinumScoreMax: 2875, platinumScoreStar: 2 };
+  const data = rinnet.ratingData(ok({ old50: [row], new10: [act1Row, act2Row], pScore: [row] }), ok([REMOTE_MUSIC]));
   const expected = 17150; // 14.6 + 插值 1.9 + SSS+ 0.3 + AB 0.3 + FB 0.05
+  const expectedAct2 = 16150; // 13.6 + 1.9 + 0.3 + 0.3 + 0.05
+  assert.equal(data.best_rating_list[0].song_id, 870);
   assert.equal(data.best_rating_list[0].rating, expected);
-  assert.equal(data.best_new_rating_list[0].rating, Math.floor(expected / 5) * 5, "N10 截断到 0.005 的倍数");
+  assert.equal(data.best_rating_list[1].song_id, 1068, "Re:Fresh Act.1（オーバーライド）应从 new10 移入 B50");
+  assert.equal(data.best_rating_list[1].chart_constant, 13.7);
+  assert.equal(data.best_new_rating_list.length, 1, "N10 仅保留 Re:Fresh Act.2 新歌");
+  assert.equal(data.best_new_rating_list[0].song_id, 1192);
+  assert.equal(data.best_new_rating_list[0].rating, Math.floor(expectedAct2 / 5) * 5, "N10 截断到 0.005 的倍数");
   assert.equal(data.p_score_rating_list[0].rating, 852, "P 分按本地定数 14.6 与星数计算（4 * 14.6^2 = 852.64）");
   for (const list of [data.best_rating_list, data.best_new_rating_list, data.p_score_rating_list]) {
-    assert.equal(list[0].chart_constant, 14.6);
     assert.equal(list[0].constant_source, "local-internal-catalog");
   }
+  assert.equal(data.best_rating_list[0].chart_constant, 14.6);
+  assert.equal(data.best_new_rating_list[0].chart_constant, 13.6);
+  assert.equal(data.p_score_rating_list[0].chart_constant, 14.6);
   assert.equal(data.p_score_rating_list[0].platinum_score_max, 2000, "斜杠左侧使用已取得的白金分");
   assert.equal(data.p_score_rating_list[0].platinum_score_theory, 3316, "斜杠右侧为该谱面 1658 个音符×2");
   assert.equal(data.best_rating_list[0].song_id, 870);
@@ -185,6 +197,24 @@ test("ratingData：本地曲库已收录的谱面优先使用本地最新定数�
   assert.equal(act2.best_rating_list[1].rating, 15417);
   assert.equal(act2.p_score_rating_list[0].chart_constant, 13.1);
   assert.equal(act2.p_score_rating_list[0].rating, 171);
+
+  // 全量导出补齐未在 newRating 中的 Act.1 曲目进入 B50，并跳过 Level 0 特殊白谱与已下架曲目
+  const withExport = rinnet.buildRatingSnapshot(
+    ok({ old50: [], new10: [act1Row], pScore: [] }),
+    ok([REMOTE_MUSIC]),
+    ok({
+      userMusicDetailList: [
+        { musicId: 1068, level: 3, techScoreMax: 1008197, isFullBell: true, platinumScoreMax: 2875, platinumScoreStar: 2 },
+        { musicId: 1076, level: 3, techScoreMax: 1007500, isAllBreak: true, isFullBell: true, platinumScoreMax: 2700, platinumScoreStar: 2 },
+        { musicId: 8081, level: 10, techScoreMax: 1009000, isAllBreak: true }, // Level 0 白谱（const=0），不计分表
+        { musicId: 22, level: 3, techScoreMax: 1009000, isAllBreak: true }, // 已下架曲目（status=unavailable），仅导出不进分表
+      ],
+    })
+  );
+  assert.equal(withExport.rating.best_new_rating_list.length, 0, "全为 Act.1 时单服 rinnet 的 N10 为空");
+  assert.deepEqual(withExport.rating.best_rating_list.map(x => x.song_id), [1076, 1068], "Act.1 全部归入 B50 并按重算 Rating 排序");
+  assert.equal(withExport.rating.best_rating_list[1].is_full_bell, true, "导出里的 FB 灯合并保留");
+  assert.equal(withExport.allCharts.length, 2, "allCharts 供双服全曲合并使用");
 });
 
 test("rinnet 曲库外新歌缺少有效服务器曲库或定数格式无效时拒绝出图", () => {
@@ -339,16 +369,19 @@ test("单曲快照：按绑定卡号的 aimeId 查，不要求默认卡", async 
   assert.ok(server.calls.some((c) => c.route === "api/game/ongeki/song/870?aimeId=44153"), "必须带绑定卡的 aimeId");
 });
 
-test("分表快照：绑定卡不是默认卡时拒绝，默认卡才读 newRating", async () => {
+test("分表快照：绑定卡不是默认卡时拒绝，默认卡才读 newRating 与 export", async () => {
   const badClient = rinnet.createClient({ fetchImpl: snapshotServer({ "api/user/me": ok({ cards: [{ ...CARD, default: false }] }) }).fetchImpl });
   await assert.rejects(() => badClient.snapshot({ ...BINDING }, "chart", null, async () => {}), /设为默认/);
 
   const server = snapshotServer();
   const client = rinnet.createClient({ fetchImpl: server.fetchImpl });
   const result = await client.snapshot({ ...BINDING }, "chart", null, async () => {});
-  assert.deepEqual(result.rating.best_rating_list, []);
+  assert.equal(result.rating.best_rating_list.length, 1, "分表快照融合 export 中的有效成绩");
+  assert.equal(result.rating.best_rating_list[0].song_id, 870);
+  assert.equal(result.allCharts.length, 1);
   assert.ok(server.calls.some((c) => c.route === "api/game/ongeki/newRating"));
   assert.ok(server.calls.some((c) => c.route === "api/game/ongeki/data/musicList"));
+  assert.ok(server.calls.some((c) => c.route === "api/game/ongeki/export"));
 });
 
 test("rinnet 每次分表重新读取服务器曲库，曲库外新歌不复用过旧定数；读取失败直接报错", async () => {

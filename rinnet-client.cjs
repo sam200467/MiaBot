@@ -182,16 +182,33 @@ function serverMusicIndex(raw) {
   }
   return index;
 }
+// 当前版本新曲池为 Re:Fresh Act.2：本地曲库已收录的旧版本（含 Re:Fresh Act.1）一律归入 B50，
+// 避免 rinnet 尚未切版本时把 Act.1 误算进 N10；本地曲库未收录的新歌沿用服务器分组。
+const CURRENT_NEW_VERSION_ID = "Re:Fresh Act.2";
+
+function isNewSongVersion(localSong, fallbackFromNewList) {
+  if (localSong) return String(localSong.versionID || "") === CURRENT_NEW_VERSION_ID;
+  return Boolean(fallbackFromNewList);
+}
+function parseServerChartConstant(song, difficulty) {
+  const field = difficulty === 10 ? "level4" : "level" + difficulty;
+  const raw = song?.[field];
+  const parts = typeof raw === "string" && raw.match(/^\s*(\d{1,2})\s*,\s*(\d{1,2})\s*$/);
+  if (!parts) return null;
+  const hundredths = Number(parts[1]) * 100 + Number(parts[2]);
+  if (hundredths <= 0 || hundredths > 1590 || hundredths % 10 !== 0) return null;
+  return hundredths / 100;
+}
 function serverChartConstant(song, difficulty) {
   const field = difficulty === 10 ? "level4" : "level" + difficulty;
   const raw = song?.[field];
   const parts = typeof raw === "string" && raw.match(/^\s*(\d{1,2})\s*,\s*(\d{1,2})\s*$/);
   if (!parts) fail("CATALOG", "rinnet 服务器曲库没有该谱面的有效定数，这次不回退本地数据。");
-  const hundredths = Number(parts[1]) * 100 + Number(parts[2]);
-  if (hundredths <= 0 || hundredths > 1590 || hundredths % 10 !== 0) {
+  const value = parseServerChartConstant(song, difficulty);
+  if (value === null) {
     fail("CATALOG", "rinnet 服务器曲库的谱面定数格式异常，这次不回退本地数据。");
   }
-  return hundredths / 100;
+  return value;
 }
 function localChartConstant(song, difficulty) {
   const pos = difficulty === 10 ? 4 : difficulty;
@@ -201,9 +218,31 @@ function localChartConstant(song, difficulty) {
   if (!Number.isFinite(value) || value <= 0 || value > 15.9 || !Number.isInteger(value * 10)) return null;
   return value;
 }
-function ratingData(raw, rawMusicCatalog) {
+function ratingComboRank(row) {
+  if (row.is_all_break) return row.score >= 1010000 ? 3 : 2;
+  if (row.is_full_combo) return 1;
+  return 0;
+}
+function compareNormalRows(a, b) {
+  return (b.rating - a.rating) ||
+    (b.score - a.score) ||
+    (ratingComboRank(b) - ratingComboRank(a)) ||
+    (Number(Boolean(b.is_full_bell)) - Number(Boolean(a.is_full_bell))) ||
+    (b.chart_constant - a.chart_constant);
+}
+function comparePlatinumRows(a, b) {
+  return (b.rating - a.rating) ||
+    (b.platinum_score_star - a.platinum_score_star) ||
+    (b.platinum_score_max - a.platinum_score_max) ||
+    (b.chart_constant - a.chart_constant) ||
+    (b.score - a.score);
+}
+function buildRatingSnapshot(raw, rawMusicCatalog, rawExport) {
   const value = unwrap(raw);
   if (!value || !Array.isArray(value.old50) || !Array.isArray(value.new10) || !Array.isArray(value.pScore)) fail("FORMAT", "rinnet 没有返回新版 B50、N10 和 P50 数据，请在网站确认音击版本。");
+  if (value.old50.length > 50 || value.new10.length > 10 || value.pScore.length > 50) {
+    fail("FORMAT", "rinnet 的分表数量与预期不一致，这次先不出图啦。");
+  }
   let remoteSongs = null;
   let remoteError = null;
   if (rawMusicCatalog !== undefined) {
@@ -215,52 +254,163 @@ function ratingData(raw, rawMusicCatalog) {
     if (remoteError) throw remoteError;
     fail("FORMAT", "rinnet 服务器曲库格式异常，不能核对当前定数。");
   }
-  function list(rows, kind, max) {
-    if (rows.length > max) fail("FORMAT", "rinnet 的分表数量与预期不一致，这次先不出图啦。");
-    const mapped = normalizeScores(rows).map(item => {
-      const localSong = byId.get(item.musicId), pos = item.difficulty === 10 ? 4 : item.difficulty;
-      const localConstant = localChartConstant(localSong, item.difficulty);
-      let song = remoteSongs?.get(item.musicId) || null;
-      let constant = localConstant;
-      let constantSource = "local-internal-catalog";
-      if (constant === null) {
-        song = requireRemoteSongs().get(item.musicId);
-        constant = serverChartConstant(song, item.difficulty);
+
+  let exportScores = [];
+  if (rawExport !== undefined) {
+    const unwrappedExport = unwrap(rawExport);
+    const exportList = Array.isArray(unwrappedExport) ? unwrappedExport : unwrappedExport?.userMusicDetailList;
+    if (!Array.isArray(exportList)) {
+      fail("FORMAT", "rinnet 的全量成绩导出格式与预期不同，这次先不出图，需要适配后再试。");
+    }
+    const alreadyNormalized = exportList.length > 0 && exportList.every(row =>
+      row && typeof row === "object" && Object.hasOwn(row, "difficulty") && !Object.hasOwn(row, "level")
+    );
+    exportScores = alreadyNormalized ? exportList : normalizeExportScores(exportList);
+  }
+
+  const byChart = new Map();
+  function upsert(item, flags) {
+    const key = `${item.musicId}:${item.difficulty}`;
+    const existing = byChart.get(key);
+    if (!existing) {
+      byChart.set(key, {
+        ...item,
+        isFullCombo: Boolean(item.isFullCombo || item.isAllBreak),
+        fromOld50: Boolean(flags.fromOld50),
+        fromNew10: Boolean(flags.fromNew10),
+        fromPScore: Boolean(flags.fromPScore),
+        fromExport: Boolean(flags.fromExport),
+      });
+      return;
+    }
+    const nextIsAllBreak = Boolean(existing.isAllBreak || item.isAllBreak);
+    const betterPlatinum =
+      (item.platinumScoreStar > existing.platinumScoreStar) ||
+      (item.platinumScoreStar === existing.platinumScoreStar && item.platinumScoreMax > existing.platinumScoreMax);
+    byChart.set(key, {
+      ...existing,
+      techScoreMax: Math.max(existing.techScoreMax, item.techScoreMax),
+      isAllBreak: nextIsAllBreak,
+      isFullCombo: Boolean(existing.isFullCombo || item.isFullCombo || nextIsAllBreak),
+      isFullBell: Boolean(existing.isFullBell || item.isFullBell),
+      platinumScoreStar: betterPlatinum ? item.platinumScoreStar : existing.platinumScoreStar,
+      platinumScoreMax: betterPlatinum ? item.platinumScoreMax : existing.platinumScoreMax,
+      fromOld50: existing.fromOld50 || Boolean(flags.fromOld50),
+      fromNew10: existing.fromNew10 || Boolean(flags.fromNew10),
+      fromPScore: existing.fromPScore || Boolean(flags.fromPScore),
+      fromExport: existing.fromExport || Boolean(flags.fromExport),
+    });
+  }
+
+  for (const item of normalizeScores(value.old50)) upsert(item, { fromOld50: true });
+  for (const item of normalizeScores(value.new10)) upsert(item, { fromNew10: true });
+  for (const item of normalizeScores(value.pScore)) upsert(item, { fromPScore: true });
+  for (const item of exportScores) {
+    if (!(item.techScoreMax > 0)) continue;
+    upsert(item, { fromExport: true });
+  }
+
+  const bestCandidates = [];
+  const newCandidates = [];
+  const platinumCandidates = [];
+  const allCharts = [];
+
+  for (const entry of byChart.values()) {
+    const fromRating = entry.fromOld50 || entry.fromNew10 || entry.fromPScore;
+    const localSong = byId.get(entry.musicId);
+    const pos = entry.difficulty === 10 ? 4 : entry.difficulty;
+    const localConstant = localChartConstant(localSong, entry.difficulty);
+
+    // 仅来自全量导出的记录：跳过曲库中已下架曲目，以及无定数的 Level 0 特殊白谱。
+    if (!fromRating) {
+      if (!(entry.techScoreMax > 0)) continue;
+      if (localSong && String(localSong.status || "").toLowerCase() === "unavailable") continue;
+      if (localSong && localConstant === null) continue;
+    }
+
+    let song = remoteSongs?.get(entry.musicId) || null;
+    let constant = localConstant;
+    let constantSource = "local-internal-catalog";
+    if (constant === null) {
+      if (fromRating) {
+        song = requireRemoteSongs().get(entry.musicId);
+        constant = serverChartConstant(song, entry.difficulty);
+        constantSource = "rinnet-server-catalog";
+      } else {
+        constant = parseServerChartConstant(song, entry.difficulty);
+        if (constant === null) continue;
         constantSource = "rinnet-server-catalog";
       }
-      const title = (typeof localSong?.name === "string" && localSong.name.trim())
-        ? localSong.name
-        : (typeof song?.name === "string" && song.name.trim() ? song.name : "");
-      if (!title) fail("FORMAT", "rinnet 服务器曲库缺少歌曲名称，不能核对这份分表。");
-      const artist = String(localSong?.artistName || song?.artistName || "");
-      // RinNET supplies the earned P score, but not the chart's theoretical max.
-      // Each note can contribute two Platinum Score points.
-      const noteTotal = Number(localSong?.noteTotal?.[pos] ?? song?.noteTotal?.[pos]);
-      if (kind === "platinum" && (!Number.isSafeInteger(noteTotal) || noteTotal <= 0)) {
-        fail("CATALOG", "这份 rinnet 分表的白金分理论值还不在本地曲库里，需要更新曲库后再查。");
-      }
-      let rating = technicalRating(constant, item);
-      if (kind === "new") rating = Math.floor(rating / 5) * 5;
-      if (kind === "platinum") rating = Math.floor(item.platinumScoreStar * constant * constant + 1e-9);
-      return { song_id: item.musicId, dataSource: "rinnet", chart_constant: constant, constant_source: constantSource,
-        music: { name: title, artist, music_id: String(item.musicId) },
-        difficulty_id: item.difficulty, score: item.techScoreMax, rating,
-        is_all_break: item.isAllBreak, is_full_combo: item.isFullCombo, is_full_bell: item.isFullBell,
-        platinum_score_star: item.platinumScoreStar, platinum_score_max: item.platinumScoreMax,
-        ...(kind === "platinum" ? { platinum_score_theory: noteTotal * 2 } : {}) };
-    });
-    if (kind === "platinum") {
-      mapped.sort((a, b) => (b.rating - a.rating) || (b.platinum_score_star - a.platinum_score_star) || (b.platinum_score_max - a.platinum_score_max) || (b.chart_constant - a.chart_constant));
-    } else {
-      mapped.sort((a, b) => (b.rating - a.rating) || (b.score - a.score) || (b.chart_constant - a.chart_constant));
     }
-    return mapped;
+
+    const title = (typeof localSong?.name === "string" && localSong.name.trim())
+      ? localSong.name
+      : (typeof song?.name === "string" && song.name.trim() ? song.name : "");
+    if (!title) {
+      if (fromRating) fail("FORMAT", "rinnet 服务器曲库缺少歌曲名称，不能核对这份分表。");
+      continue;
+    }
+    const artist = String(localSong?.artistName || song?.artistName || "");
+    // RinNET supplies the earned P score, but not the chart's theoretical max.
+    // Each note can contribute two Platinum Score points.
+    const noteTotal = Number(localSong?.noteTotal?.[pos] ?? song?.noteTotal?.[pos]);
+    const hasTheory = Number.isSafeInteger(noteTotal) && noteTotal > 0;
+    if (entry.fromPScore && !hasTheory) {
+      fail("CATALOG", "这份 rinnet 分表的白金分理论值还不在本地曲库里，需要更新曲库后再查。");
+    }
+
+    const isNew = isNewSongVersion(localSong, entry.fromNew10);
+    const tech = technicalRating(constant, entry);
+    const newTech = Math.floor(tech / 5) * 5;
+    const pRating = Math.floor(entry.platinumScoreStar * constant * constant + 1e-9);
+    const baseRow = {
+      song_id: entry.musicId,
+      dataSource: "rinnet",
+      chart_constant: constant,
+      constant_source: constantSource,
+      music: { name: title, artist, music_id: String(entry.musicId) },
+      difficulty_id: entry.difficulty,
+      score: entry.techScoreMax,
+      is_all_break: entry.isAllBreak,
+      is_full_combo: entry.isFullCombo,
+      is_full_bell: entry.isFullBell,
+      platinum_score_star: entry.platinumScoreStar,
+      platinum_score_max: entry.platinumScoreMax,
+      ...(hasTheory ? { platinum_score_theory: noteTotal * 2 } : {}),
+    };
+
+    allCharts.push({ ...baseRow, rating: isNew ? newTech : tech, is_new: isNew });
+
+    const eligibleNormal = entry.techScoreMax > 0 && (entry.fromOld50 || entry.fromNew10 || entry.fromExport);
+    if (eligibleNormal) {
+      if (isNew) newCandidates.push({ ...baseRow, rating: newTech });
+      else bestCandidates.push({ ...baseRow, rating: tech });
+    }
+    const eligiblePlatinum = entry.fromPScore || (entry.platinumScoreStar > 0 && entry.platinumScoreMax > 0 && hasTheory);
+    if (eligiblePlatinum && hasTheory) {
+      platinumCandidates.push({ ...baseRow, rating: pRating, platinum_score_theory: noteTotal * 2 });
+    }
   }
-  const best = list(value.old50, "best", 50), newest = list(value.new10, "new", 10), platinum = list(value.pScore, "platinum", 50);
+
+  const best = bestCandidates.sort(compareNormalRows).slice(0, 50);
+  const newest = newCandidates.sort(compareNormalRows).slice(0, 10);
+  const platinum = platinumCandidates.sort(comparePlatinumRows).slice(0, 50);
   const average = rows => Math.floor(rows.reduce((n, row) => n + row.rating, 0) / 50);
-  return { best_rating_list: best, best_new_rating_list: newest, p_score_rating_list: platinum,
-    best_rating: average(best), best_new_rating: average(newest), p_score_rating: average(platinum),
-    rating: average(best) + average(newest) + average(platinum) };
+  return {
+    rating: {
+      best_rating_list: best,
+      best_new_rating_list: newest,
+      p_score_rating_list: platinum,
+      best_rating: average(best),
+      best_new_rating: average(newest),
+      p_score_rating: average(platinum),
+      rating: average(best) + average(newest) + average(platinum),
+    },
+    allCharts,
+  };
+}
+function ratingData(raw, rawMusicCatalog, rawExport) {
+  return buildRatingSnapshot(raw, rawMusicCatalog, rawExport).rating;
 }
 
 function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
@@ -362,6 +512,13 @@ function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
       return card;
     }
     await checkCard();
+    async function fetchExportScores() {
+      const exported = unwrap(await get("api/game/ongeki/export"));
+      if (!Array.isArray(exported?.userMusicDetailList)) fail("FORMAT", "rinnet 的全量成绩导出格式与预期不同，这次先不出图，需要适配后再试。");
+      const accessCode = exported.userData?.accessCode;
+      if (accessCode != null && normalizeCardNumber(accessCode) !== binding.cardNumber) fail("CARD_CHANGED", "导出的成绩与绑定卡不一致，请确认 rinnet 默认卡后再试。");
+      return normalizeExportScores(exported.userMusicDetailList);
+    }
     const profile = normalizeProfile(await get("api/game/ongeki/profile?aimeId=" + encodeURIComponent(binding.aimeId)));
     const result = { source: "rinnet", profile };
     if (kind === "song") {
@@ -370,13 +527,12 @@ function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
     } else if (kind === "chart") {
       const rawRating = await get("api/game/ongeki/newRating");
       const rawMusicCatalog = await get("api/game/ongeki/data/musicList");
-      result.rating = ratingData(rawRating, rawMusicCatalog);
+      const exportScores = await fetchExportScores();
+      const computed = buildRatingSnapshot(rawRating, rawMusicCatalog, exportScores);
+      result.rating = computed.rating;
+      result.allCharts = computed.allCharts;
     } else {
-      const exported = unwrap(await get("api/game/ongeki/export"));
-      if (!Array.isArray(exported?.userMusicDetailList)) fail("FORMAT", "rinnet 的全量成绩导出格式与预期不同，这次先不出图，需要适配后再试。");
-      const accessCode = exported.userData?.accessCode;
-      if (accessCode != null && normalizeCardNumber(accessCode) !== binding.cardNumber) fail("CARD_CHANGED", "导出的成绩与绑定卡不一致，请确认 rinnet 默认卡后再试。");
-      result.records = normalizeExportScores(exported.userMusicDetailList).map(recordRow).filter(Boolean);
+      result.records = (await fetchExportScores()).map(recordRow).filter(Boolean);
     }
     // Do not silently use a different default card if it changed during fetching.
     await checkCard();
@@ -384,4 +540,4 @@ function createClient({ fetchImpl = httpFetch, proxyUrl = "" } = {}) {
   }
   return { login, totp, cards, bind, snapshot, close: () => dispatcher?.close() };
 }
-module.exports = { createClient, RinnetError, diagnosticText, normalizeCardNumber, findCard, cardsFrom, normalizeProfile, normalizeScores, normalizeExportScores, ratingData, technicalRating };
+module.exports = { createClient, RinnetError, diagnosticText, normalizeCardNumber, findCard, cardsFrom, normalizeProfile, normalizeScores, normalizeExportScores, buildRatingSnapshot, ratingData, technicalRating };
