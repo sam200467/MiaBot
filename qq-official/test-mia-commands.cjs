@@ -1241,4 +1241,8 @@ test("绑定失败文案：区分账号密码错误、网络波动与二次验�
   const twoFaErr = await triggerBindFail("该账号开启了二次验证，当前版本暂不支持自动输入验证码（代码 1）");
   assert.match(twoFaErr, /没能完成/);
   assert.doesNotMatch(twoFaErr, /检查一下账号和密码/);
+
+  const unverifiedErr = await triggerBindFail("该 BEMANICN 账号尚未验证邮箱，请先在 accounts.bemanicn.com 完成邮箱验证（代码 1）");
+  assert.match(unverifiedErr, /没能完成/);
+  assert.doesNotMatch(unverifiedErr, /检查一下账号和密码/);
 });

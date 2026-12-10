@@ -75,9 +75,9 @@ const BROWSER_CANDIDATES = [
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ];
-// 4.2.12：双服合并分表升级为全曲跨服拼灯（同谱面合并最高分与 FC/AB/FB 灯牌并重算 Rating），
-// 单服 rinnet 与双服合并分表统一改用全量导出并按 Re:Fresh Act.2 规则划定新旧曲（Act.1 归入 B50）。
-const VERSION = "4.2.12-merged-cross-lamp";
+// 4.2.13：适配新版 BEMANICN SSO（accounts.bemanicn.com）Vue 登录页、内联二次验证、
+// Naive UI 错误提示与 /consent OAuth 授权确认页。
+const VERSION = "4.2.13-bemanicn-sso-login";
 
 // 开发模式（node ongenki-exe.js 直跑）时用 cwd，exe 模式用 exe 所在目录；
 // GUI 会把核心解压到临时目录运行，用 ONGEKI_APP_DIR 指回 GUI 所在目录（配置文件放那里）
@@ -778,9 +778,9 @@ async function headlessLogin(email, password) {
 /* ------------------------------------------------------------------ */
 /* 浏览器凭据登录（GUI 使用）                                      */
 /* ------------------------------------------------------------------ */
-// bemanicn 的登录页由 Inertia/Jetstream 管理。直接伪造 HTTP POST 容易因
-// Cookie、CSRF、Inertia 响应或站点安全策略而把有效凭据误判为错误。
-// 这里在一个全新的临时浏览器配置中按真实页面流程填写并提交。
+// bemanicn 的登录页已升级为 accounts.bemanicn.com Vue 3 SPA（同时兼容旧版 bemanicn.com
+// Inertia/Jetstream 表单）。直接伪造 HTTP POST 容易因 Cookie、CSRF、站点安全策略或接口变更
+// 失效，这里在一个全新的临时浏览器配置中按真实页面流程填写、提交并完成 OAuth 授权。
 async function describeBrowserPage(cdp) {
   try {
     const info = await cdp.evaluate(`(() => {
@@ -807,16 +807,39 @@ async function describeBrowserPage(cdp) {
 async function browserCredentialLogin(email, password, options = {}) {
   const allowVisibleFallback = options.allowVisibleFallback !== false;
   const attemptTimeoutMs = options.attemptTimeoutMs || 100000;
+  const stepTimeoutMs = options.stepTimeoutMs || 30000;
+  const authorizeUrlOverride = options.authorizeUrl || "";
+  const exchangeCallback = options.exchangeCallback || exchangeOtogameCallbackCode;
   let activeBrowser = null;
 
+  const LOGIN_FORM_FINDER = `(() => {
+    const passwordInput = document.querySelector("#password, input[type=password], input[autocomplete='current-password']");
+    const form = passwordInput && passwordInput.closest("form");
+    const scope = form || document;
+    const emailInput =
+      scope.querySelector("#email, input[type=email], input[autocomplete='username'], input[name='email'], input[name='login'], input[name='username']") ||
+      [...scope.querySelectorAll("input")].find(el => {
+        const t = (el.getAttribute("type") || "text").toLowerCase();
+        return (t === "text" || t === "email") && el !== passwordInput && el.getAttribute("autocomplete") !== "one-time-code";
+      }) || null;
+    const submit = form && form.querySelector("button[type=submit], input[type=submit], button.auth-btn");
+    return { emailInput, passwordInput, form, submit };
+  })()`;
+
   const attempt = async (headless) => {
-    const redirectData = await fetchWithRetry(`${API_BASE}/aime/user/redirect`, {
-      headers: { Accept: "application/json", "User-Agent": UA },
-    }, { timeoutMs: 20000, retries: 2, label: "获取大饼授权链接" }, response => response.json());
-    const authorizeUrl = redirectData?.data?.redirect;
+    let authorizeUrl = authorizeUrlOverride;
     if (!authorizeUrl) {
-      throw new Error("无法获取授权链接: " + JSON.stringify(redirectData).slice(0, 200));
+      const redirectData = await fetchWithRetry(`${API_BASE}/aime/user/redirect`, {
+        headers: { Accept: "application/json", "User-Agent": UA },
+      }, { timeoutMs: 20000, retries: 2, label: "获取大饼授权链接" }, response => response.json());
+      authorizeUrl = redirectData?.data?.redirect;
+      if (!authorizeUrl) {
+        throw new Error("无法获取授权链接: " + JSON.stringify(redirectData).slice(0, 200));
+      }
     }
+    const authHost = new URL(authorizeUrl).hostname;
+    const isSsoHost = (hostname) =>
+      hostname === authHost || hostname === "bemanicn.com" || hostname.endsWith(".bemanicn.com");
 
     const b = await launchEdge({ headless });
     activeBrowser = b;
@@ -869,25 +892,27 @@ async function browserCredentialLogin(email, password, options = {}) {
       let currentUrl = capturedCallbackUrl || await cdp.evaluate(`location.href`);
       let current = new URL(currentUrl);
 
-      if (!capturedCallbackUrl && /\/login/.test(current.pathname)) {
-        // The login page is mounted by JavaScript after the document load event.
+      if (!capturedCallbackUrl && isSsoHost(current.hostname) && (current.pathname === "/" || /\/login/.test(current.pathname))) {
+        // The login page is mounted by JavaScript (Vue SPA / Inertia) after the document load event.
         // Wait for the complete form instead of assuming a fixed delay is enough.
         const formReady = await waitForStep(`(() => {
-          const emailInput = document.querySelector("#email, input[type=email]");
-          const passwordInput = document.querySelector("#password, input[type=password]");
-          const form = emailInput && emailInput.closest("form");
-          const submit = form && form.querySelector("button[type=submit], input[type=submit]");
-          return !!(emailInput && passwordInput && form && submit);
-        })()`, 30000, 250, "加载 bemanicn 登录表单");
+          const authHost = ${JSON.stringify(authHost)};
+          const isSso = location.hostname === authHost || /(^|\\.)bemanicn\\.com$/i.test(location.hostname);
+          if (!isSso || (location.pathname !== "/" && !/\\/login/.test(location.pathname))) {
+            return "NAV:" + location.href;
+          }
+          const { emailInput, passwordInput, form, submit } = ${LOGIN_FORM_FINDER};
+          return (emailInput && passwordInput && form && submit) ? "READY" : null;
+        })()`, stepTimeoutMs, 250, "加载 bemanicn 登录表单");
         if (typeof formReady === "string" && formReady.startsWith("CALLBACK:")) {
           currentUrl = formReady.slice(9);
           current = new URL(currentUrl);
+        } else if (typeof formReady === "string" && formReady.startsWith("NAV:")) {
+          currentUrl = formReady.slice(4);
+          current = new URL(currentUrl);
         } else {
           const submitted = await cdp.evaluate(`(() => {
-            const emailInput = document.querySelector("#email, input[type=email]");
-            const passwordInput = document.querySelector("#password, input[type=password]");
-            const form = emailInput && emailInput.closest("form");
-            const submit = form && form.querySelector("button[type=submit], input[type=submit]");
+            const { emailInput, passwordInput, form, submit } = ${LOGIN_FORM_FINDER};
             if (!emailInput || !passwordInput || !form || !submit) return "登录表单元素缺失";
             const setValue = (input, value) => {
               const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -903,13 +928,18 @@ async function browserCredentialLogin(email, password, options = {}) {
           if (submitted !== "ok") throw new Error("无法提交登录页: " + submitted);
 
           const loginOutcome = await waitForStep(`(() => {
-            if (location.pathname === "/two-factor-challenge") return "2FA:" + location.href;
-            if (location.pathname !== "/login") return "NAV:" + location.href;
-            const errors = [...document.querySelectorAll(".text-red-600, .text-red-500, [role=alert]")]
+            if (location.pathname === "/two-factor-challenge" || document.querySelector("input[autocomplete='one-time-code']")) {
+              return "2FA:" + location.href;
+            }
+            if (location.pathname === "/verify-email-pending") {
+              return "UNVERIFIED:" + location.href;
+            }
+            if (!/\\/login/.test(location.pathname)) return "NAV:" + location.href;
+            const errors = [...document.querySelectorAll(".text-red-600, .text-red-500, [role=alert], .n-notification-main__content, .n-message__content, p.err")]
               .map(node => (node.textContent || "").trim()).filter(Boolean).join(" ");
             if (errors) return "ERROR:" + errors;
             return null;
-          })()`, 30000, 500, "提交登录等待跳转");
+          })()`, stepTimeoutMs, 250, "提交登录等待跳转");
 
           if (loginOutcome.startsWith("ERROR:")) {
             throw new CredentialError(loginOutcome.slice(6).replace(/\s+/g, " ").trim());
@@ -917,41 +947,116 @@ async function browserCredentialLogin(email, password, options = {}) {
           if (loginOutcome.startsWith("2FA:")) {
             throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
           }
+          if (loginOutcome.startsWith("UNVERIFIED:")) {
+            throw new Error("该 BEMANICN 账号尚未验证邮箱，请先在 accounts.bemanicn.com 完成邮箱验证");
+          }
           currentUrl = loginOutcome.startsWith("CALLBACK:") ? loginOutcome.slice(9) : loginOutcome.slice(4);
           current = new URL(currentUrl);
         }
       }
 
-      // 首次授权可能出现 Passport 确认页，提交“同意/授权”表单。
-      for (let i = 0; i < 3 && !capturedCallbackUrl && current.hostname === "bemanicn.com"; i++) {
+      // 登录后进入 accounts.bemanicn.com/consent（已授权会自动跳回调，首次授权需点击同意按钮），
+      // 同时兼容旧版 bemanicn.com/oauth/authorize 的表单确认页。
+      for (let i = 0; i < 3 && !capturedCallbackUrl && isSsoHost(current.hostname); i++) {
         if (current.pathname === "/two-factor-challenge") {
           throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
+        }
+        if (current.pathname === "/verify-email-pending") {
+          throw new Error("该 BEMANICN 账号尚未验证邮箱，请先在 accounts.bemanicn.com 完成邮箱验证");
         }
         if (/\/login/.test(current.pathname)) {
           throw new CredentialError("登录后仍停留在登录页");
         }
-        const before = current.href;
-        const approval = await cdp.evaluate(`(() => {
-          const forms = [...document.querySelectorAll("form")];
-          const form = forms.find(f => /oauth\\/authorize/.test(f.action || "") &&
-            !f.querySelector('input[name="_method"][value="DELETE"]'));
-          if (!form) return "missing";
-          const button = form.querySelector("button[type=submit], input[type=submit]");
-          if (form.requestSubmit) form.requestSubmit(button || undefined);
-          else if (button) button.click();
-          else form.submit();
-          return "submitted";
-        })()`);
-        if (approval !== "submitted") {
-          throw new Error("授权流程异常，页面上没有找到授权表单（" + current.pathname + "）");
+
+        const consentState = await waitForStep(`(() => {
+          const authHost = ${JSON.stringify(authHost)};
+          const isSso = location.hostname === authHost || /(^|\\.)bemanicn\\.com$/i.test(location.hostname);
+          if (!isSso) return "NAV:" + location.href;
+          if (location.pathname === "/two-factor-challenge" || document.querySelector("input[autocomplete='one-time-code']")) {
+            return "2FA:" + location.href;
+          }
+          if (location.pathname === "/verify-email-pending") return "UNVERIFIED:" + location.href;
+          if (/\\/login/.test(location.pathname)) return "LOGIN:" + location.href;
+          if (location.pathname === "/dashboard") return "DASHBOARD:" + location.href;
+          const legacyForm = [...document.querySelectorAll("form")].find(f =>
+            /oauth\\/authorize/.test(f.action || "") &&
+            !f.querySelector('input[name="_method"][value="DELETE"]')
+          );
+          if (legacyForm) return "LEGACY_FORM";
+          if (location.pathname === "/consent") {
+            const consentBtn = document.querySelector(".box button.auth-btn:not([disabled]), main button.auth-btn:not([disabled]), button.auth-btn:not([disabled])");
+            if (consentBtn) return "CONSENT_BTN";
+          }
+          const err = [...document.querySelectorAll("p.err, .n-notification-main__content, .n-message__content, [role=alert]")]
+            .map(node => (node.textContent || "").trim()).filter(Boolean).join(" ");
+          if (err) return "ERROR:" + err;
+          return null;
+        })()`, stepTimeoutMs, 250, "等待 bemanicn 授权确认页");
+
+        if (consentState.startsWith("CALLBACK:")) {
+          currentUrl = consentState.slice(9);
+          current = new URL(currentUrl);
+          break;
         }
-        const nextUrl = await waitForStep(
-          `location.href !== ${JSON.stringify(before)} && location.href`,
-          30000,
-          500,
-          "提交 OAuth 授权等待跳转"
-        );
-        currentUrl = typeof nextUrl === "string" && nextUrl.startsWith("CALLBACK:") ? nextUrl.slice(9) : nextUrl;
+        if (consentState.startsWith("NAV:")) {
+          currentUrl = consentState.slice(4);
+          current = new URL(currentUrl);
+          continue;
+        }
+        if (consentState.startsWith("2FA:")) {
+          throw new Error("该账号开启了二次验证，当前版本暂不支持自动输入验证码");
+        }
+        if (consentState.startsWith("UNVERIFIED:")) {
+          throw new Error("该 BEMANICN 账号尚未验证邮箱，请先在 accounts.bemanicn.com 完成邮箱验证");
+        }
+        if (consentState.startsWith("LOGIN:")) {
+          throw new CredentialError("登录后仍停留在登录页");
+        }
+        if (consentState.startsWith("DASHBOARD:")) {
+          throw new Error("授权流程异常，登录后未进入 OAuth 授权页（/dashboard）");
+        }
+        if (consentState.startsWith("ERROR:")) {
+          throw new Error("授权确认页返回错误: " + consentState.slice(6).replace(/\s+/g, " ").trim());
+        }
+
+        const before = await cdp.evaluate(`location.href`);
+        let approval = "missing";
+        if (consentState === "CONSENT_BTN") {
+          approval = await cdp.evaluate(`(() => {
+            const btn = document.querySelector(".box button.auth-btn:not([disabled]), main button.auth-btn:not([disabled]), button.auth-btn:not([disabled])");
+            if (!btn) return "missing";
+            btn.click();
+            return "submitted";
+          })()`);
+        } else if (consentState === "LEGACY_FORM") {
+          approval = await cdp.evaluate(`(() => {
+            const forms = [...document.querySelectorAll("form")];
+            const form = forms.find(f => /oauth\\/authorize/.test(f.action || "") &&
+              !f.querySelector('input[name="_method"][value="DELETE"]'));
+            if (!form) return "missing";
+            const button = form.querySelector("button[type=submit], input[type=submit]");
+            if (form.requestSubmit) form.requestSubmit(button || undefined);
+            else if (button) button.click();
+            else form.submit();
+            return "submitted";
+          })()`);
+        }
+        if (approval !== "submitted") {
+          throw new Error("授权流程异常，页面上没有找到授权按钮或表单（" + current.pathname + "）");
+        }
+
+        const nextOutcome = await waitForStep(`(() => {
+          if (location.href !== ${JSON.stringify(before)}) return "NAV:" + location.href;
+          const err = [...document.querySelectorAll("p.err, .n-notification-main__content, .n-message__content, [role=alert]")]
+            .map(node => (node.textContent || "").trim()).filter(Boolean).join(" ");
+          if (err) return "ERROR:" + err;
+          return null;
+        })()`, stepTimeoutMs, 250, "提交 OAuth 授权等待跳转");
+
+        if (nextOutcome.startsWith("ERROR:")) {
+          throw new Error("提交 OAuth 授权失败: " + nextOutcome.slice(6).replace(/\s+/g, " ").trim());
+        }
+        currentUrl = nextOutcome.startsWith("CALLBACK:") ? nextOutcome.slice(9) : nextOutcome.slice(4);
         current = new URL(currentUrl);
       }
 
@@ -1003,7 +1108,7 @@ async function browserCredentialLogin(email, password, options = {}) {
 
     if (browserResult?.mode === "callback") {
       console.log("  [浏览器登录] 已拦截 OAuth 回调，直接向大饼 API 换取令牌…");
-      const exchanged = await exchangeOtogameCallbackCode(browserResult.code, browserResult.state);
+      const exchanged = await exchangeCallback(browserResult.code, browserResult.state);
       console.log("  [浏览器登录] 凭据验证与 OAuth 授权成功");
       return exchanged;
     }
@@ -1035,7 +1140,7 @@ async function browserCredentialLogin(email, password, options = {}) {
   try {
     return await timedAttempt(true);
   } catch (e) {
-    if (e instanceof CredentialError || /二次验证|还没有绑定游戏卡片/.test(e.message || "")) throw e;
+    if (e instanceof CredentialError || /二次验证|还没有绑定游戏卡片|尚未验证邮箱/.test(e.message || "")) throw e;
     if (!allowVisibleFallback) {
       throw new Error("后台自动登录失败（本页不会打开浏览器）: " + (e.message || e));
     }

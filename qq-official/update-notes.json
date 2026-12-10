@@ -1,8 +1,7 @@
 {
-  "version": "4.2.12-merged-cross-lamp",
-  "date": "2026-12-06",
+  "version": "4.2.13-bemanicn-sso-login",
+  "date": "2026-12-09",
   "notes": [
-    "双服合并分表（/合并分表）升级为双服全曲跨服拼灯：读取大饼全曲成绩与 rinnet 全量导出，同一谱面自动合并两服最高技术分与 FC / AB / FB 灯牌（如一服 1005 FB + 另一服 10075 AB 合并为 10075 ABFB）后按本地最新定数重算 Rating 并重排。",
-    "修复 rinnet 将 Re:Fresh Act.1 曲目（如 オーバーライド）误计入 New 10 的问题：单服 rinnet /分表 与双服 /合并分表 统一改用全量导出并严格按 Re:Fresh Act.2 划定新旧曲，Act.1 全部归入 B50 参与排名。"
+    "修复大饼（u.otogame.net）因 BEMANICN 登录系统迁移至新版 accounts.bemanicn.com 导致的自动登录超时问题：适配新版 Vue 登录页的账号/密码输入框、Naive UI 错误提示、内联二次验证检测、未验证邮箱提示以及 /consent OAuth 授权确认流程。"
   ]
 }

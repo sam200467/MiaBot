@@ -9,7 +9,7 @@ test.after(()=>{assert.ok(fs.realpathSync(cache).startsWith(fs.realpathSync(outp
 const file=path.join(__dirname,"app-template.js"),loaded=new Module(file,module);
 loaded.filename=file;loaded.paths=module.paths;
 let source=fs.readFileSync(file,"utf8").replace("const JACKET_DOWNLOAD_BUDGET_MS = 20000;","const JACKET_DOWNLOAD_BUDGET_MS = 250;");
-loaded._compile(source.slice(0,source.lastIndexOf("\nmain().catch"))+"\nmodule.exports={downloadJacket,localizeJackets,fetchWithTimeout,fetchWithRetry,CDP,launchEdge,killBrowser,captureChartPreview,captureLevelScoreImage,captureConstantTableImage};",file);
+loaded._compile(source.slice(0,source.lastIndexOf("\nmain().catch"))+"\nmodule.exports={downloadJacket,localizeJackets,fetchWithTimeout,fetchWithRetry,CDP,launchEdge,killBrowser,captureChartPreview,captureLevelScoreImage,captureConstantTableImage,browserCredentialLogin,CredentialError};",file);
 const app=loaded.exports;
 async function stalledServer() {
   let requests=0;
@@ -258,5 +258,203 @@ test("CDP 支持事件订阅与单行超时提示，并能用 Fetch.enable 拦�
     }
     redirector.closeAllConnections();
     await new Promise(resolve=>redirector.close(resolve));
+  }
+});
+
+function createMockBemanicnSpaServer() {
+  const spaHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>BEMANICN</title></head><body>
+<div id="app"></div>
+<script>
+const app = document.getElementById("app");
+function showToast(msg) {
+  const wrap = document.createElement("div");
+  wrap.className = "n-notification-container";
+  wrap.innerHTML = '<div class="n-notification"><div class="n-notification-main"><pre class="n-notification-main__content"></pre></div></div>';
+  wrap.querySelector("pre").textContent = msg;
+  document.body.appendChild(wrap);
+}
+function renderLogin() {
+  app.innerHTML = '<form class="form">' +
+    '<input class="auth-field" placeholder="邮箱 / 用户名" autocomplete="username">' +
+    '<input class="auth-field" type="password" placeholder="密码" autocomplete="current-password">' +
+    '<button class="auth-btn" type="submit">登录</button>' +
+    '</form>';
+  const form = app.querySelector("form");
+  const [userInput, passInput] = app.querySelectorAll("input");
+  let loginVal = "", passVal = "";
+  userInput.addEventListener("input", e => { loginVal = e.target.value; });
+  passInput.addEventListener("input", e => { passVal = e.target.value; });
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const q = new URLSearchParams(location.search);
+    const reqId = q.get("authRequestID") || "";
+    const res = await fetch("/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ login: loginVal, password: passVal, authRequestID: reqId }),
+    });
+    const data = await res.json();
+    if (!res.ok) { showToast(data.message || "登录失败"); return; }
+    if (data.mfa_required) {
+      app.innerHTML = '<form class="form"><p class="hint">请输入二步验证码</p>' +
+        '<input class="auth-field" autocomplete="one-time-code">' +
+        '<button class="auth-btn" type="submit">验证</button></form>';
+      return;
+    }
+    if (data.email_verified === false) {
+      history.replaceState({}, "", "/verify-email-pending?authRequestID=" + encodeURIComponent(reqId));
+      app.innerHTML = "<p>请先验证邮箱</p>";
+      return;
+    }
+    history.replaceState({}, "", "/consent?authRequestID=" + encodeURIComponent(reqId));
+    renderConsent(reqId);
+  });
+}
+function renderConsent(reqId) {
+  app.innerHTML = "<p>…</p>";
+  setTimeout(async () => {
+    const res = await fetch("/oauth/consent?authRequestID=" + encodeURIComponent(reqId));
+    const data = await res.json();
+    if (data.redirect) {
+      window.location.href = data.redirect;
+      return;
+    }
+    app.innerHTML = '<div class="box"><p class="lead">是否授权</p><ul class="scopes"><li>profile</li></ul>' +
+      '<button class="auth-btn">同意授权</button><button class="ghost">拒绝</button></div>';
+    app.querySelector("button.auth-btn").addEventListener("click", async () => {
+      const r2 = await fetch("/oauth/consent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auth_request_id: reqId, approve: true }),
+      });
+      const d2 = await r2.json();
+      window.location.href = d2.redirect;
+    });
+  }, 120);
+}
+setTimeout(() => {
+  if (location.pathname === "/login") renderLogin();
+  else if (location.pathname === "/consent") renderConsent(new URLSearchParams(location.search).get("authRequestID") || "");
+}, 60);
+</script></body></html>`;
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/oauth/authorize") {
+      const mode = u.searchParams.get("mode") || "auto";
+      res.writeHead(302, { Location: `/login?authRequestID=${encodeURIComponent(mode)}` });
+      res.end();
+      return;
+    }
+    if (u.pathname === "/login" || u.pathname === "/consent") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(spaHtml);
+      return;
+    }
+    if (u.pathname === "/auth/login" && req.method === "POST") {
+      let body = "";
+      req.on("data", c => { body += c; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        res.writeHead(parsed.password === "wrong" ? 401 : 200, { "Content-Type": "application/json" });
+        if (parsed.password === "wrong") {
+          res.end(JSON.stringify({ message: "邮箱或密码错误" }));
+        } else if (parsed.login === "mfa@example.com") {
+          res.end(JSON.stringify({ mfa_required: true }));
+        } else if (parsed.login === "unverified@example.com") {
+          res.end(JSON.stringify({ email_verified: false }));
+        } else {
+          res.end(JSON.stringify({ ok: true, email_verified: true }));
+        }
+      });
+      return;
+    }
+    if (u.pathname === "/oauth/consent" && req.method === "GET") {
+      const reqId = u.searchParams.get("authRequestID") || "auto";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (reqId === "auto") {
+        res.end(JSON.stringify({ redirect: "https://u.otogame.net/auth/callback?code=AUTO_CODE&state=AUTO_STATE" }));
+      } else {
+        res.end(JSON.stringify({ client: "otogame", scopes: ["profile", "email"] }));
+      }
+      return;
+    }
+    if (u.pathname === "/oauth/consent" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ redirect: "https://u.otogame.net/auth/callback?code=MANUAL_CODE&state=MANUAL_STATE" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  return server;
+}
+
+test("新版 accounts.bemanicn.com Vue SPA 登录：覆盖自动授权、首次确认、密码错误、内联 2FA 与未验证邮箱", async () => {
+  const server = createMockBemanicnSpaServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const fakeExchange = async (code, state) => ({
+    TOKEN: `tok:${code}`,
+    REFRESH_TOKEN: `ref:${state}`,
+    ID_TOKEN: `id:${code}`,
+    name: "TestPlayer",
+  });
+  try {
+    // 1) 已授权账号：/login -> /consent 自动跳回调 -> CDP 拦截直换令牌
+    const autoRes = await app.browserCredentialLogin("ok@example.com", "secret", {
+      allowVisibleFallback: false,
+      stepTimeoutMs: 10000,
+      authorizeUrl: `${base}/oauth/authorize?mode=auto`,
+      exchangeCallback: fakeExchange,
+    });
+    assert.equal(autoRes.TOKEN, "tok:AUTO_CODE");
+    assert.equal(autoRes.REFRESH_TOKEN, "ref:AUTO_STATE");
+
+    // 2) 首次授权账号：/login -> /consent 异步出现 button.auth-btn -> 点击同意并拦截回调
+    const manualRes = await app.browserCredentialLogin("ok@example.com", "secret", {
+      allowVisibleFallback: false,
+      stepTimeoutMs: 10000,
+      authorizeUrl: `${base}/oauth/authorize?mode=manual`,
+      exchangeCallback: fakeExchange,
+    });
+    assert.equal(manualRes.TOKEN, "tok:MANUAL_CODE");
+    assert.equal(manualRes.REFRESH_TOKEN, "ref:MANUAL_STATE");
+
+    // 3) 密码错误：捕获 Naive UI toast，抛出 CredentialError（不包装为后台超时）
+    await assert.rejects(
+      () => app.browserCredentialLogin("ok@example.com", "wrong", {
+        allowVisibleFallback: false,
+        stepTimeoutMs: 10000,
+        authorizeUrl: `${base}/oauth/authorize?mode=auto`,
+        exchangeCallback: fakeExchange,
+      }),
+      err => err instanceof app.CredentialError && /邮箱或密码错误/.test(err.message)
+    );
+
+    // 4) 内联二步验证：留在 /login 但出现 input[autocomplete="one-time-code"]
+    await assert.rejects(
+      () => app.browserCredentialLogin("mfa@example.com", "secret", {
+        allowVisibleFallback: false,
+        stepTimeoutMs: 10000,
+        authorizeUrl: `${base}/oauth/authorize?mode=auto`,
+        exchangeCallback: fakeExchange,
+      }),
+      /二次验证/
+    );
+
+    // 5) 未验证邮箱：跳至 /verify-email-pending
+    await assert.rejects(
+      () => app.browserCredentialLogin("unverified@example.com", "secret", {
+        allowVisibleFallback: false,
+        stepTimeoutMs: 10000,
+        authorizeUrl: `${base}/oauth/authorize?mode=auto`,
+        exchangeCallback: fakeExchange,
+      }),
+      /尚未验证邮箱/
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
   }
 });

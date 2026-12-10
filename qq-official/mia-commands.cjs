@@ -686,7 +686,7 @@ function createMiaCommands(options = {}) {
             const reason = core.safeError(error);
             if (/^(?:登录失败[:：])|邮箱或密码错误|密码错误|账号或密码/.test(reason)) {
               reply = T.bindFailed(reason);
-            } else if (/二次验证|绑定游戏卡片/.test(reason)) {
+            } else if (/二次验证|绑定游戏卡片|尚未验证邮箱/.test(reason)) {
               reply = T.bindOtherFailed(reason);
             } else if (/超时|fetch failed|网络|建连|ECONN|ETIMEDOUT|ENOTFOUND|UND_ERR|自动登录失败|获取数据失败|HTTP 5\d\d/i.test(reason)) {
               reply = T.bindNetworkFailed(reason);
